@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 112" role="img" aria-labelledby="title desc">
+  <title id="title">Squashed spider placeholder</title>
+  <desc id="desc">A friendly eight-legged spider flattened into an unofficial project mascot.</desc>
+  <g fill="none" stroke="#191919" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M91 45 68 31 39 22M87 53 58 46 24 45M87 63 58 73 31 90M96 70 80 87 70 104"/>
+    <path d="M91 45 68 31 39 22M87 53 58 46 24 45M87 63 58 73 31 90M96 70 80 87 70 104" transform="translate(240 0) scale(-1 1)"/>
+  </g>
+  <ellipse cx="120" cy="94" rx="78" ry="8" fill="#202020" opacity=".16"/>
+  <ellipse cx="120" cy="59" rx="55" ry="24" fill="#252525"/>
+  <ellipse cx="120" cy="58" rx="30" ry="19" fill="#d9b978" stroke="#191919" stroke-width="4"/>
+  <ellipse cx="82" cy="58" rx="8" ry="9" fill="#252525"/>
+  <ellipse cx="158" cy="58" rx="8" ry="9" fill="#252525"/>
+  <circle cx="108" cy="54" r="2.8" fill="#fff4dc"/>
+  <circle cx="132" cy="54" r="2.8" fill="#fff4dc"/>
+  <path d="M38 18c8-6 15-6 22-2m120 0c8-4 15-4 22 2" fill="none" stroke="#b64c44" stroke-width="4" stroke-linecap="round"/>
+</svg>

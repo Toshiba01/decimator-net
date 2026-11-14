@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>decimator-net — Unofficial Control Panel</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="window">
+    <header class="titlebar">decimator-net <span>UNOFFICIAL</span></header>
+    <div class="workspace">
+      <div class="top-row">
+        <fieldset class="device-box">
+          <legend>Available Devices = <span id="device-count">Scanning…</span></legend>
+          <label class="sr-only" for="device-select">Available devices</label>
+          <select id="device-select"><option>Scanning…</option></select>
+          <div class="actions">
+            <button type="button" disabled title="Load Defaults is not mapped yet">Load Defaults</button>
+            <button type="button" disabled title="Firmware updates are not available">Update Firmware</button>
+          </div>
+          <div class="api-token-row">
+            <label for="api-token">Remote API token</label>
+            <input id="api-token" type="password" autocomplete="off" spellcheck="false" placeholder="Only needed for a protected remote service">
+            <button id="save-api-token" type="button">Save for this session</button>
+            <button id="clear-api-token" type="button">Clear</button>
+          </div>
+        </fieldset>
+        <div class="brand"><img src="/squashed-spider.svg" alt="Placeholder illustration of a squashed spider"><span>UNOFFICIAL PROJECT</span><small>Not affiliated with Decimator Design</small></div>
+      </div>
+      <nav id="tabs" class="tabs" aria-label="Device pages"></nav>
+      <main id="panel" class="panel" aria-live="polite"></main>
+    </div>
+    <footer class="statusbar"><span id="read-state">Connecting…</span><span id="sample-time"></span></footer>
+  </div>
+</body>
+</html>

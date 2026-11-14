@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+UCP 3.0.6 ARM.app/
+UCP 3.0.6 ARM.dmg
+
+.DS_Store

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "decimator-net"
+version = "0.1.0"
+description = "Local status collector and web panel for Decimator MD-HX and MD-LX"
+requires-python = ">=3.10"
+dependencies = ["decimctl>=0.4,<0.5"]
+
+[project.scripts]
+decimator-net = "decimator_net.cli:main"
+decimator-web = "decimator_net.web:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+decimator_net = ["static/*"]
