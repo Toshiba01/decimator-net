@@ -38,15 +38,17 @@ Use Python 3.10 or later on macOS or Linux. The computer running the service
 must have USB access to the converters. Linux also needs the `libftdi` runtime
 library.
 
-Install the project and its Python dependencies in an environment, then start
-the web panel:
+The service currently needs the project's `decimctl` source checkout with
+MD-HX V2 support; the released `decimctl` 0.4 package does not include those
+APIs yet. Create a Python environment, install that checkout and this project,
+then start the web panel:
 
 ```sh
-python -m pip install .
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e /path/to/decimctl -e .
 decimator-web
 ```
-
-MD-HX V2 control requires a `decimctl` build with MD-HX V2 support.
 
 Open [http://127.0.0.1:8765](http://127.0.0.1:8765). The service finds and
 polls connected converters every two seconds. To print a single status snapshot

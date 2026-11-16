@@ -10,7 +10,7 @@ path; no UCP binary internals are used for this mapping.
 
 | Device menu | Current implementation | Remaining work |
 | --- | --- | --- |
-| MD-HX Input Status | Reads SDI/HDMI lock and signal format through `decimctl`; the web panel and Companion expose status. | Recheck live discovery and format decoding after both USB devices enumerate. |
+| MD-HX Input Status | Reads SDI/HDMI lock and signal format through `decimctl`; the web panel and Companion expose status. Current live HX and LX readings are recorded below. | Check additional input formats and lock transitions with more sources. |
 | MD-HX Control | Output source, HDMI output type, scaler source/reference, overlay target, 3G level, Output 1 loop, and No Signal colours have service endpoints and Companion actions. | Exercise the untested choices on hardware and restore the starting values. |
 | MD-HX Scaling/TPG | Output format, PSF, horizontal filter, motion detect, flips, TPG enable/pattern, and test audio are exposed. User capture checks confirmed Black and Red TPG output; other options need individual checks. | Verify the remaining menu choices and readbacks on hardware. |
 | MD-HX Aspect | All four Aspect menus have labeled web selects, Companion actions, and fresh register readback. The web Aspect page also has an illustrative input-to-output framing diagram driven by the detected input mode, scaler output mode, and selected image-aspect options. UCP calls OUT IMAGE ASPECT code 0 “Fit (Letter/Pillar Box or Anamorphic)”; the web select now uses that wording for the same code. IN/OUT IMAGE share one byte with independent bit masks. | Verify the remaining IN/OUT IMAGE menu choices beyond the first transition; compare the illustration against additional UCP Aspect selections. The other UCP display labels were not read in this pass. |
@@ -104,6 +104,18 @@ USB connections. The live web panel continued listing HX `CLD07151` and LX
 `USB device not found` for the selected HX. Its prior last-seen time remained
 visible. This confirms offline retention and reporting during simultaneous USB
 removal; reconnect recovery is still pending.
+
+On 2026-11-16, the service discovered both converters over USB and read their
+status without a discovery error. Ten status polls spaced two seconds apart
+reported both devices online each time. The HX (`CLD07151`, firmware 2.0)
+reported SDI Unlocked and HDMI `HD 1280x720p50`; its configured routes were
+SDI output from SDI IN, HDMI output from the scaler, HDMI IN as the scaler
+source, Source reference, and Scaler/TPG as the overlay target. Its scaler
+format was `HD 1920x1080i59.94`. The LX (`LXAEG554`, firmware 1.1) reported
+SDI Unlocked and HDMI `HD 1920x1080i59.94`, with output mode `HDMI to HDMI and
+SDI`. This verifies current two-device discovery and status decoding, and a
+short period of stable polling. It does not verify recovery across a live USB
+unplug/replug or a sustained run; those checks remain open.
 
 ## Load Defaults observation
 
