@@ -134,15 +134,27 @@ def export_profile(device):
         for pair, value in enumerate(pairs, start=1):
             add("/api/hx/audio-pair", {"output": output, "pair": pair, "code": _code(audio_pair_options, value, f"{output.upper()} audio pair {pair}")})
 
-    for path, code_key in (
-        ("umd-foreground", "umd_foreground_code"), ("umd-background", "umd_background_code"),
-        ("input-format-overlay", "input_format_overlay_code"),
-        ("input-format-foreground", "input_format_foreground_code"),
-        ("input-format-background", "input_format_background_code"),
-        ("no-signal-foreground", "no_signal_foreground_code"),
-        ("no-signal-background", "no_signal_background_code"),
+    for path, code_key, raw_key, options_key in (
+        ("umd-foreground", "umd_foreground_code", None, "umd_foreground_options"),
+        ("umd-background", "umd_background_option_code", "umd_background_code", "umd_background_options"),
+        ("input-format-overlay", "input_format_overlay_code", None, "input_format_overlay_options"),
+        ("input-format-foreground", "input_format_foreground_code", None, "input_format_foreground_options"),
+        ("input-format-background", "input_format_background_option_code", "input_format_background_code", "input_format_background_options"),
+        ("no-signal-foreground", "no_signal_foreground_code", None, "no_signal_color_options"),
+        ("no-signal-background", "no_signal_background_code", None, "no_signal_color_options"),
     ):
-        add(f"/api/hx/{path}", {"code": configuration[code_key]})
+        if code_key in configuration:
+            code = configuration[code_key]
+        elif raw_key and raw_key in configuration:
+            code = decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_RAW_TO_MENU.get(
+                configuration[raw_key])
+            if code is None:
+                raise ValueError(f"unsupported raw palette value for {path}")
+        else:
+            continue
+        if type(code) is not int or code not in range(len(configuration.get(options_key, []))):
+            raise ValueError(f"unsupported menu choice for {path}")
+        add(f"/api/hx/{path}", {"code": code})
     add("/api/hx/umd-enabled", {"enabled": int(bool(configuration["umd_enabled"]))})
     text = configuration.get("umd_text")
     if isinstance(text, str) and len(text) <= 16 and all(" " <= character <= "~" for character in text):

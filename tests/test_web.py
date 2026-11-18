@@ -63,19 +63,18 @@ class WebPanelTests(unittest.TestCase):
                 write.assert_called_once_with("/api/hx/hdmi-output-source", "CLD07151", 1)
 
             with urlopen(base + "/") as response:
-                self.assertIn(b"Remote API token", response.read())
+                self.assertIn(b"Network access passphrase", response.read())
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
 
-    def test_api_binding_requires_strong_token_outside_loopback(self):
+    def test_api_binding_accepts_user_chosen_passphrase_strength(self):
         validate_api_binding("127.0.0.1", None)
-        validate_api_binding("localhost", "a" * 32)
+        validate_api_binding("localhost", "short")
+        validate_api_binding("0.0.0.0", "short")
         with self.assertRaisesRegex(ValueError, "required"):
             validate_api_binding("0.0.0.0", None)
-        with self.assertRaisesRegex(ValueError, "at least 32"):
-            validate_api_binding("127.0.0.1", "short")
 
     def test_observed_post_reset_profile_replays_through_mapped_controls(self):
         root = Path(__file__).parents[1]
@@ -85,6 +84,10 @@ class WebPanelTests(unittest.TestCase):
         profile = json.loads(
             (root / "docs/profiles/md-hx-post-load-defaults-2026-11-14.json").read_text()
         )
+        bundled = json.loads(
+            (root / "src/decimator_net/static/md-hx-observed-defaults.json").read_text()
+        )
+        self.assertEqual(bundled, profile)
         expected = export_profile({
             "model": evidence["model"],
             "serial": evidence["serial"],
@@ -102,6 +105,50 @@ class WebPanelTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(len(result["applied"]), 77)
         self.assertEqual(write.call_count, 77)
+
+    def test_observed_lx_defaults_profile_is_bundled_and_replays(self):
+        root = Path(__file__).parents[1]
+        evidence = json.loads(
+            (root / "docs/evidence/lx-post-load-defaults-2026-11-18.json").read_text()
+        )
+        profile = json.loads(
+            (root / "docs/profiles/md-lx-post-load-defaults-2026-11-18.json").read_text()
+        )
+        bundled = json.loads(
+            (root / "src/decimator_net/static/md-lx-observed-defaults.json").read_text()
+        )
+        expected = dict(evidence)
+        expected["name"] = profile["name"]
+        self.assertEqual(profile, expected)
+        self.assertEqual(bundled, profile)
+
+        store = SnapshotStore()
+        store.snapshot = {"devices": [{"model": "MD-LX", "serial": "LXAEG554", "online": True}]}
+        with patch.object(store, "apply_control", return_value={"serial": "LXAEG554"}) as write:
+            result, status = store.apply_profile("LXAEG554", profile)
+
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["applied"], [{"control": "/api/lx/output-mode", "ok": True}])
+        write.assert_called_once_with("/api/lx/output-mode", "LXAEG554", 0)
+
+    def test_malformed_later_profile_step_prevents_all_writes(self):
+        store = SnapshotStore()
+        serial = "CLD07151"
+        store.snapshot = {"devices": [{"model": "MD-HX", "serial": serial, "online": True}]}
+        profile = {
+            "format": "decimator-net-profile",
+            "version": 1,
+            "model": "MD-HX",
+            "steps": [
+                {"control": "/api/hx/umd-enabled", "payload": {"enabled": 1}},
+                {"control": "/api/hx/audio-pair", "payload": {"output": "hdmi", "pair": []}},
+            ],
+        }
+        with patch.object(store, "apply_control") as write:
+            with self.assertRaisesRegex(ValueError, "audio pair must be an integer"):
+                store.apply_profile(serial, profile)
+            write.assert_not_called()
 
     def test_serves_fixture_status_and_packaged_page(self):
         fixture = Path(__file__).with_name("fixtures") / "status.json"
@@ -122,6 +169,16 @@ class WebPanelTests(unittest.TestCase):
                 self.assertIn(b"decimator-net", page)
                 self.assertIn(b"UNOFFICIAL PROJECT", page)
                 self.assertNotIn(b"www.decimator.com", page)
+            with urlopen(base + "/md-hx-observed-defaults.json") as response:
+                self.assertEqual(response.headers["Content-Type"], "application/json; charset=utf-8")
+                profile = json.load(response)
+                self.assertEqual(profile["model"], "MD-HX")
+                self.assertEqual(len(profile["steps"]), 77)
+            with urlopen(base + "/md-lx-observed-defaults.json") as response:
+                self.assertEqual(response.headers["Content-Type"], "application/json; charset=utf-8")
+                profile = json.load(response)
+                self.assertEqual(profile["model"], "MD-LX")
+                self.assertEqual(profile["steps"], [{"control": "/api/lx/output-mode", "payload": {"mode": 0}}])
             request = Request(base + "/api/lx/output-mode",
                               json.dumps({"serial": "LXAEG554", "mode": 3}).encode(),
                               {"Content-Type": "application/json"}, method="POST")

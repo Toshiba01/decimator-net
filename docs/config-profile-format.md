@@ -1,5 +1,8 @@
 # Device configuration profiles
 
+The web panel keeps a separate profile draft for each converter while the
+page stays open. Status refreshes and switching converters preserve each draft.
+
 Profiles are project-owned, portable collections of mapped settings. They do
 not represent factory defaults and must never include raw register snapshots or
 unknown bytes. Applying a profile uses the same validated, read-back-confirmed
@@ -39,18 +42,27 @@ writes.
 
 The web panel's Setup page can export the selected device's mapped settings to
 a JSON download, accept a profile file or pasted JSON, and apply it with an
-explicit button. Companion exposes an explicit `Apply configuration profile
-(JSON)` action; it never applies a profile on startup or reconnect.
+explicit button. For both MD-HX and MD-LX, Setup can load the bundled observed
+defaults profile into the editor; applying it still requires the separate
+explicit Apply profile button. The Companion module exposes a read-only
+`Load observed defaults profile (JSON)` action for the selected model, which
+places that model's profile in the
+`observed_defaults_profile_json` variable. Its existing `Apply configuration
+profile (JSON)` action is separate; use `%observed_defaults_profile_json%` as
+the profile input after reviewing it. The module also exposes an explicit
+`Export current configuration profile (JSON)` action, which places the JSON in
+the `profile_export_json` variable without writing to the converter. Profiles
+are never applied on startup or reconnect.
 
-[`docs/profiles/`](profiles/README.md) includes a profile generated from the
-mapped settings read after one observed MD-HX Load Defaults operation. It
-replays those mapped values only; it does not call the native reset or assert
-that every value is a factory default.
+[`docs/profiles/`](profiles/README.md) includes profiles generated from the
+mapped settings read after observed MD-HX and MD-LX Load Defaults operations.
+They replay only mapped values; they do not call the native reset or assert
+that every device setting is a factory default.
 
 ## Current status
 
-Profile export is available in the web panel; import and apply are available
-in the web panel and Companion using the existing per-control setters. Export
+Profile export is available in the web panel and Companion; import and apply
+are available in the web panel and Companion using the existing per-control setters. Export
 omits the UMD text when its stored bytes are outside the verified
 printable-ASCII setter range; the profile includes a warning rather than
 silently changing that text. Graticule presets are one-shot actions, so the

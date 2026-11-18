@@ -463,7 +463,7 @@
     {
       "control": "/api/hx/umd-background",
       "payload": {
-        "code": 8
+        "code": 1
       }
     },
     {
@@ -481,7 +481,7 @@
     {
       "control": "/api/hx/input-format-background",
       "payload": {
-        "code": 8
+        "code": 1
       }
     },
     {

@@ -1,0 +1,1 @@
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="215f", ATTR{idProduct}=="6000", GROUP="decimator-net", MODE="0660"

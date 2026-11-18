@@ -1,6 +1,7 @@
 """Local Decimator USB web panel with verified control writes."""
 
 import argparse
+import base64
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -24,29 +25,30 @@ from .profiles import export_profile
 
 STATIC = Path(__file__).with_name("static")
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
-        ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}
+        ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml",
+        ".json": "application/json; charset=utf-8"}
 
 
 class SnapshotStore:
     def __init__(self, fixture=None):
         self.fixture = fixture
         self.lock = threading.Lock()
-        self.usb_lock = threading.Lock()
+        self.usb_lock = threading.RLock()
         self.known = {}
         self.snapshot = {"sampled_at": utc_now(), "discovery_error": None, "devices": []}
 
     def refresh(self):
-        if self.fixture:
-            snapshot = json.loads(self.fixture.read_text(encoding="utf-8"))
-        else:
-            with self.lock:
-                known = dict(self.known)
-            with self.usb_lock:
+        with self.usb_lock:
+            if self.fixture:
+                snapshot = json.loads(self.fixture.read_text(encoding="utf-8"))
+            else:
+                with self.lock:
+                    known = dict(self.known)
                 snapshot = poll(known)
-        snapshot["source"] = "fixture" if self.fixture else "usb"
-        with self.lock:
-            self.snapshot = snapshot
-            self.known = {device["serial"]: device for device in snapshot["devices"]}
+            snapshot["source"] = "fixture" if self.fixture else "usb"
+            with self.lock:
+                self.snapshot = snapshot
+                self.known = {device["serial"]: device for device in snapshot["devices"]}
 
     def get(self):
         with self.lock:
@@ -119,18 +121,20 @@ class SnapshotStore:
         }
         with self.usb_lock:
             result = actions[path](serial, value)
-        with self.lock:
-            devices = [result if d["serial"] == serial else d for d in self.snapshot["devices"]]
-            self.snapshot = dict(self.snapshot, sampled_at=utc_now(), devices=devices)
+            with self.lock:
+                devices = [result if d["serial"] == serial else d for d in self.snapshot["devices"]]
+                self.snapshot = dict(self.snapshot, sampled_at=utc_now(), devices=devices)
+                self.known[serial] = result
         return result
 
     def apply_profile(self, serial, profile):
         if self.fixture:
             raise ValueError("fixture preview cannot write to hardware")
-        if not isinstance(profile, dict) or profile.get("format") != "decimator-net-profile" or profile.get("version") != 1:
+        if (not isinstance(profile, dict) or profile.get("format") != "decimator-net-profile"
+                or type(profile.get("version")) is not int or profile["version"] != 1):
             raise ValueError("unsupported configuration profile format or version")
         model = profile.get("model")
-        if model not in {"MD-HX", "MD-LX"}:
+        if model not in ("MD-HX", "MD-LX"):
             raise ValueError("profile model must be MD-HX or MD-LX")
         snapshot = self.get()
         device = next((item for item in snapshot.get("devices", []) if item.get("serial") == serial), None)
@@ -171,26 +175,42 @@ class SnapshotStore:
             if not isinstance(step, dict) or set(step) != {"control", "payload"}:
                 raise ValueError("each profile step must have only control and payload")
             path, payload = step["control"], step["payload"]
-            if path not in allowed_paths or (model == "MD-LX") != (path == "/api/lx/output-mode"):
+            if (not isinstance(path, str) or path not in allowed_paths
+                    or (model == "MD-LX") != (path == "/api/lx/output-mode")):
                 raise ValueError(f"control {path!r} is not available for profile model {model}")
             if not isinstance(payload, dict) or "serial" in payload:
                 raise ValueError("profile step payload must be an object without serial")
-            identity = (path, payload.get("field") if path == "/api/hx/audio-meters" else
-                        (payload.get("output"), payload.get("pair")) if path == "/api/hx/audio-pair" else
-                        payload.get("output") if path == "/api/hx/test-audio" else None)
+            identity = (path,)
+            if path == "/api/hx/audio-meters":
+                field = payload.get("field")
+                if not isinstance(field, str):
+                    raise ValueError("audio meter field must be a string")
+                identity = (path, field)
+            elif path in ("/api/hx/audio-pair", "/api/hx/test-audio"):
+                output = payload.get("output")
+                if not isinstance(output, str):
+                    raise ValueError("audio output must be a string")
+                identity = (path, output)
+                if path == "/api/hx/audio-pair":
+                    pair = payload.get("pair")
+                    if type(pair) is not int:
+                        raise ValueError("audio pair must be an integer")
+                    identity = (path, output, pair)
             if identity in seen:
                 raise ValueError(f"duplicate control in profile: {path}")
             seen.add(identity)
 
         applied = []
-        for index, step in enumerate(steps):
-            try:
-                value = control_value(step["control"], step["payload"])
-                result = self.apply_control(step["control"], serial, value)
-                applied.append({"control": step["control"], "ok": True})
-            except Exception as exc:
-                return {"ok": False, "model": model, "serial": serial, "applied": applied,
-                        "failed_step": index, "error": f"{type(exc).__name__}: {exc}"}, 409
+        # Keep other requests from changing hardware between profile steps.
+        with self.usb_lock:
+            for index, step in enumerate(steps):
+                try:
+                    value = control_value(step["control"], step["payload"])
+                    self.apply_control(step["control"], serial, value)
+                    applied.append({"control": step["control"], "ok": True})
+                except Exception as exc:
+                    return {"ok": False, "model": model, "serial": serial, "applied": applied,
+                            "failed_step": index, "error": f"{type(exc).__name__}: {exc}"}, 409
         return {"ok": True, "model": model, "serial": serial, "applied": applied}, 200
 
 
@@ -242,10 +262,24 @@ def is_loopback_host(host):
 
 
 def validate_api_binding(host, api_token):
-    if api_token and (len(api_token) < 32 or not api_token.isascii()):
-        raise ValueError("DECIMATOR_NET_API_TOKEN must be at least 32 ASCII characters")
+    if api_token and any(not 0x20 <= ord(char) <= 0x7e for char in api_token):
+        raise ValueError("API access passphrase must use printable ASCII characters")
     if not is_loopback_host(host) and not api_token:
-        raise ValueError("a 32-character DECIMATOR_NET_API_TOKEN is required when binding beyond loopback")
+        raise ValueError("an API access passphrase is required when binding beyond loopback")
+
+
+def api_token_from_environment(environ=None):
+    environ = os.environ if environ is None else environ
+    token = environ.get("DECIMATOR_NET_API_TOKEN")
+    if token:
+        return token
+    encoded = environ.get("DECIMATOR_NET_API_TOKEN_B64")
+    if not encoded:
+        return None
+    try:
+        return base64.b64decode(encoded, validate=True).decode("ascii")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("DECIMATOR_NET_API_TOKEN_B64 must contain a base64-encoded ASCII passphrase") from exc
 
 
 def handler_for(store, api_token=None):
@@ -257,7 +291,7 @@ def handler_for(store, api_token=None):
             expected = f"Bearer {api_token}"
             if hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
                 return True
-            self.respond(json.dumps({"error": "valid bearer token required"}).encode(),
+            self.respond(json.dumps({"error": "valid network access passphrase required"}).encode(),
                          "application/json; charset=utf-8", 401)
             return False
 
@@ -339,7 +373,8 @@ def handler_for(store, api_token=None):
                 return
             if path == "/":
                 path = "/index.html"
-            if path not in {"/index.html", "/style.css", "/app.js", "/squashed-spider.svg"}:
+            if path not in {"/index.html", "/style.css", "/app.js", "/squashed-spider.svg",
+                            "/md-hx-observed-defaults.json", "/md-lx-observed-defaults.json"}:
                 self.send_error(404)
                 return
             target = STATIC / path.lstrip("/")
@@ -377,17 +412,26 @@ def handler_for(store, api_token=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    parser.add_argument("--env-file", type=Path, help="settings file written by decimator-net-setup-access")
+    parser.add_argument("--host", help="bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="HTTP port (default: 8765)")
     parser.add_argument("--interval", type=float, default=2.0, help="USB poll interval in seconds")
     parser.add_argument("--fixture", type=Path, help="JSON snapshot for UI development without USB")
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error("--interval must be positive")
-    api_token = os.environ.get("DECIMATOR_NET_API_TOKEN") or None
     try:
+        settings = os.environ
+        if args.env_file:
+            settings = {}
+            for line in args.env_file.read_text(encoding="ascii").splitlines():
+                key, separator, value = line.partition("=")
+                if separator:
+                    settings[key] = value
+        args.host = args.host or settings.get("DECIMATOR_NET_HOST", "127.0.0.1")
+        api_token = api_token_from_environment(settings)
         validate_api_binding(args.host, api_token)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if not args.fixture:
         apply_decimctl_04_fixes()

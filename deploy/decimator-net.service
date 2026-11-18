@@ -1,0 +1,17 @@
+[Unit]
+Description=decimator-net USB converter web service
+
+[Service]
+Type=simple
+User=decimator-net
+Group=decimator-net
+Environment=DECIMATOR_NET_HOST=127.0.0.1
+EnvironmentFile=-/etc/decimator-net/service.env
+ExecStart=/opt/decimator-net/venv/bin/decimator-web --host ${DECIMATOR_NET_HOST}
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

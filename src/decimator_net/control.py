@@ -610,9 +610,10 @@ def set_hx_umd_text(serial, text):
     return result
 
 
-def _set_hx_umd_palette(serial, code, field, method_name, options, response_key):
+def _set_hx_umd_palette(serial, code, field, method_name, options, response_key, raw_codes=None):
     if type(code) is not int or code not in range(len(options)):
         raise ValueError("invalid MD-HX UMD palette code")
+    expected_code = code if raw_codes is None else raw_codes[code]
     discovered = {decoded(s): decoded(m) for _, m, s in decimctl.list_devices()}
     if discovered.get(serial) != "MD-HX":
         raise ValueError("selected serial is not a connected MD-HX")
@@ -621,7 +622,7 @@ def _set_hx_umd_palette(serial, code, field, method_name, options, response_key)
             raise RuntimeError("opened USB device does not match selected MD-HX")
         getattr(device, method_name)(code)
     result = read_device(serial, "MD-HX")
-    if result["configuration"][response_key] != code:
+    if result["configuration"][response_key] != expected_code:
         raise RuntimeError(f"MD-HX did not retain the requested {field} palette code")
     return result
 
@@ -635,7 +636,8 @@ def set_hx_umd_foreground(serial, code):
 def set_hx_umd_background(serial, code):
     return _set_hx_umd_palette(
         serial, code, "UMD background", "set_hx_v2_umd_background",
-        decimctl.protocol.CPA_HX_V2_UMD_BACKGROUNDS, "umd_background_code")
+        decimctl.protocol.CPA_HX_V2_UMD_BACKGROUNDS, "umd_background_code",
+        decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_MENU_TO_RAW)
 
 
 def set_hx_no_signal_color(serial, field, code):
@@ -676,9 +678,10 @@ def set_hx_input_format_overlay(serial, code):
     return result
 
 
-def _set_hx_input_format_palette(serial, code, field, method_name, options, response_key):
+def _set_hx_input_format_palette(serial, code, field, method_name, options, response_key, raw_codes=None):
     if type(code) is not int or code not in range(len(options)):
         raise ValueError("invalid MD-HX input-format palette code")
+    expected_code = code if raw_codes is None else raw_codes[code]
     discovered = {decoded(s): decoded(m) for _, m, s in decimctl.list_devices()}
     if discovered.get(serial) != "MD-HX":
         raise ValueError("selected serial is not a connected MD-HX")
@@ -687,7 +690,7 @@ def _set_hx_input_format_palette(serial, code, field, method_name, options, resp
             raise RuntimeError("opened USB device does not match selected MD-HX")
         getattr(device, method_name)(code)
     result = read_device(serial, "MD-HX")
-    if result["configuration"][response_key] != code:
+    if result["configuration"][response_key] != expected_code:
         raise RuntimeError(f"MD-HX did not retain the requested input-format {field} code")
     return result
 
@@ -703,7 +706,8 @@ def set_hx_input_format_background(serial, code):
     return _set_hx_input_format_palette(
         serial, code, "background", "set_hx_v2_input_format_background",
         decimctl.protocol.CPA_HX_V2_UMD_BACKGROUNDS,
-        "input_format_background_code")
+        "input_format_background_code",
+        decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_MENU_TO_RAW)
 
 
 def set_hx_tpg_enabled(serial, enabled):

@@ -1,6 +1,10 @@
 const HX_TABS = ["Status", "Control", "Scaling/TPG", "Aspect", "Audio", "Audio Meters", "Graticules", "Text Overlays", "Setup"];
 const LX_TABS = ["Status", "Control", "Setup"];
-const state = { snapshot: null, serial: null, tab: "Status", writing: false, aspectPreview: true };
+const state = { snapshot: null, serial: null, tab: "Status", writing: false, aspectPreview: true, openSelectMenu: null };
+const EDITABLE_SELECTOR = 'input, select, textarea, [contenteditable="true"]';
+const STATUS_REFRESH_INTERVAL_MS = 250;
+const profileDrafts = new Map();
+const profileResults = new Map();
 const byId = id => document.getElementById(id);
 
 function apiFetch(url, options = {}) {
@@ -47,7 +51,15 @@ const HX_LCD_OFF_TIMES = ["5 seconds", "15 seconds", "30 seconds", "1 minute", "
 const HX_LCD_OFF_CODES = ["T_5s", "T_15s", "T_30s", "T_1m", "T_5m", "T_10m", "T_30m", "NEVER"];
 const HX_OVERLAY_TARGETS = ["sdi_input", "hdmi_input", "scaler", "none"];
 const HX_OVERLAY_TARGET_LABELS = ["SDI IN", "HDMI IN", "Scaler/TPG", "None"];
-function selectField(grid, labelText, id, options, currentIndex, device, url, key, success, extraPayload = {}) {
+const LEGACY_BACKGROUND_CODES = [0, ...Array.from({length: 17}, (_, index) => index + 8)];
+function backgroundMenuIndex(config, optionKey, rawKey) {
+  const optionCode = config[optionKey];
+  if (Number.isInteger(optionCode)) return optionCode;
+  const rawCode = Number(config[rawKey]);
+  if (rawCode === 0) return 0;
+  return rawCode >= 8 && rawCode <= 31 ? rawCode - 7 : -1;
+}
+function selectField(grid, labelText, id, options, currentIndex, device, url, key, success, extraPayload = {}, valueCodes = null) {
   const label = element("label", "field-label", labelText);
   label.htmlFor = id;
   grid.append(label);
@@ -58,7 +70,8 @@ function selectField(grid, labelText, id, options, currentIndex, device, url, ke
   select.value = String(currentIndex);
   select.disabled = state.snapshot?.source === "fixture" || currentIndex < 0;
   select.onchange = async () => {
-    const requested = Number(select.value);
+      const menuIndex = Number(select.value);
+      const requested = valueCodes ? valueCodes[menuIndex] : menuIndex;
     state.writing = true;
     select.disabled = true;
     byId("read-state").textContent = `Writing ${labelText}…`;
@@ -417,12 +430,58 @@ function renderSetup(panel, device) {
   profileArea.id = "device-profile-json";
   profileArea.rows = 10;
   profileArea.spellcheck = false;
+  profileArea.value = profileDrafts.get(device.serial) ?? "";
+  profileArea.oninput = () => profileDrafts.set(device.serial, profileArea.value);
+  function setProfileDraft(json) {
+    profileDrafts.set(device.serial, json);
+    if (state.serial === device.serial) {
+      const editor = byId("device-profile-json");
+      if (editor) editor.value = json;
+    }
+  }
   profileArea.placeholder = JSON.stringify({
     format: "decimator-net-profile", version: 1, model: device.model, name: "My setup",
     steps: [{ control: device.model === "MD-LX" ? "/api/lx/output-mode" : "/api/hx/hdmi-output-source",
       payload: device.model === "MD-LX" ? { mode: 3 } : { source: 2 } }],
   }, null, 2);
   grid.append(profileArea);
+  let builtInProfileButton = null;
+  const builtInProfiles = {
+    "MD-HX": {
+      path: "/md-hx-observed-defaults.json",
+      note: "This profile records mapped MD-HX settings read after UCP Load Defaults on 2026-11-14. It replays those mapped values; it is not a native reset and does not change unmapped settings. Loading only fills the editor. Review the JSON and click Apply profile to write settings.",
+    },
+    "MD-LX": {
+      path: "/md-lx-observed-defaults.json",
+      note: "This profile records the MD-LX output mode read after UCP Load Defaults on 2026-11-18. Output mode is the only mapped MD-LX setting in this profile. Loading only fills the editor. Review the JSON and click Apply profile to write settings.",
+    },
+  };
+  const builtInProfile = builtInProfiles[device.model];
+  if (builtInProfile) {
+    const builtInLabel = element("label", "field-label", `Built-in ${device.model} Profile`);
+    grid.append(builtInLabel);
+    builtInProfileButton = element("button", "editable-select", "Load observed defaults into editor");
+    builtInProfileButton.type = "button";
+    builtInProfileButton.onclick = async () => {
+      builtInProfileButton.disabled = true;
+      try {
+        const response = await fetch(builtInProfile.path, {cache: "no-store"});
+        const profile = await response.json();
+        if (!response.ok) throw new Error(profile.error || `HTTP ${response.status}`);
+        if (profile.model !== device.model || !Array.isArray(profile.steps)) {
+          throw new Error(`The built-in profile does not match this ${device.model}`);
+        }
+        setProfileDraft(JSON.stringify(profile, null, 2));
+        showProfileResult(`Loaded ${profile.steps.length} mapped settings into the editor. Review them, then click Apply profile to write them.`);
+      } catch (error) {
+        showProfileResult(`Could not load built-in profile: ${error.message}`);
+      } finally {
+        builtInProfileButton.disabled = state.writing;
+      }
+    };
+    grid.append(builtInProfileButton);
+    note(grid, builtInProfile.note);
+  }
   const fileLabel = element("label", "field-label", "Load Profile File");
   fileLabel.htmlFor = "device-profile-file";
   grid.append(fileLabel);
@@ -433,7 +492,7 @@ function renderSetup(panel, device) {
   fileInput.disabled = state.snapshot?.source === "fixture" || state.writing;
   fileInput.onchange = async () => {
     const file = fileInput.files?.[0];
-    if (file) profileArea.value = await file.text();
+    if (file) setProfileDraft(await file.text());
   };
   grid.append(fileInput);
   const exportLabel = element("label", "field-label", "Export Current Settings");
@@ -449,7 +508,7 @@ function renderSetup(panel, device) {
       const profile = await response.json();
       if (!response.ok) throw new Error(profile.error || `HTTP ${response.status}`);
       const json = JSON.stringify(profile, null, 2);
-      profileArea.value = json;
+      setProfileDraft(json);
       const blob = new Blob([json], {type: "application/json"});
       const url = URL.createObjectURL(blob);
       const link = element("a");
@@ -468,14 +527,25 @@ function renderSetup(panel, device) {
   const applyButton = element("button", "editable-select", "Apply profile");
   applyButton.type = "button";
   applyButton.disabled = state.snapshot?.source === "fixture" || state.writing;
+  const profileResult = element("div", "control-value", profileResults.get(device.serial) ?? "No profile applied");
+  profileResult.id = "device-profile-result";
+  function showProfileResult(message) {
+    profileResults.set(device.serial, message);
+    if (state.serial === device.serial) {
+      const currentResult = byId("device-profile-result");
+      if (currentResult) currentResult.textContent = message;
+    }
+  }
   applyButton.onclick = async () => {
+    if (state.writing) return;
     let profile;
     try { profile = JSON.parse(profileArea.value); }
-    catch { byId("read-state").textContent = "Profile is not valid JSON"; return; }
+    catch { showProfileResult("Profile is not valid JSON"); return; }
     state.writing = true;
     applyButton.disabled = true;
     fileInput.disabled = true;
-    byId("read-state").textContent = `Applying profile to ${device.serial}…`;
+    if (builtInProfileButton) builtInProfileButton.disabled = true;
+    showProfileResult(`Applying profile to ${device.serial}…`);
     try {
       const response = await apiFetch("/api/profile/apply", {
         method: "POST", headers: {"Content-Type": "application/json"},
@@ -483,20 +553,25 @@ function renderSetup(panel, device) {
       });
       const result = await response.json();
       if (!response.ok || !result.ok) {
-        const completed = Array.isArray(result.applied) ? ` ${result.applied.length} steps applied before failure.` : "";
-        throw new Error(`${result.error || `HTTP ${response.status}`}.${completed}`);
+        const step = Number.isInteger(result.failed_step) ? ` at step ${result.failed_step + 1}` : "";
+        const completed = Array.isArray(result.applied) ? ` (${result.applied.length} steps applied)` : "";
+        showProfileResult(`Profile failed${step}${completed}: ${result.error || `HTTP ${response.status}`}`);
+      } else {
+        const count = result.applied.length;
+        showProfileResult(`Applied ${count} profile ${count === 1 ? "step" : "steps"} to ${device.serial}.`);
       }
-      byId("read-state").textContent = `Applied ${result.applied.length} profile steps; reading back device…`;
     } catch (error) {
-      byId("read-state").textContent = `Profile failed: ${error.message}`;
+      showProfileResult(`Could not confirm profile result: ${error.message}`);
     } finally {
       state.writing = false;
       applyButton.disabled = false;
       fileInput.disabled = false;
+      if (builtInProfileButton) builtInProfileButton.disabled = false;
       await refresh();
     }
   };
   grid.append(applyButton);
+  grid.append(element("div", "field-label", "Profile Result"), profileResult);
   note(grid, "Profiles apply ordered control steps through existing read-back setters. A failure stops later steps; earlier successful writes remain applied. Match the profile model to the selected device before applying.");
   panel.append(grid);
 }
@@ -530,10 +605,9 @@ function renderAspect(panel, device) {
   const inputSource = configuration.scaler_source === "sdi_input" ? "sdi" : "hdmi";
   const input = device.inputs?.[inputSource];
   const inputMode = input?.locked ? input.format : null;
-  const inputFrame = aspectFromMode(inputMode, inputSource === "sdi"
-    ? sdOptions[Number(configuration.sd_in_aspect_code)] : null);
+  const inputFrame = aspectFromMode(inputMode, sdOptions[Number(configuration.sd_in_aspect_code)]);
   const outputMode = configuration.scaler_output_format || null;
-  const outputFrame = aspectFromMode(outputMode, "16:9");
+  const outputFrame = aspectFromMode(outputMode, sdOutOptions[Number(configuration.sd_out_aspect_code)]);
   const inChoice = imageAspectChoice(imageOptions[Number(configuration.in_image_aspect_code)], inputFrame.ratio);
   const outCode = Number(configuration.out_image_aspect_code);
   const outChoice = outputImageDisplayOptions[outCode] || "Unknown";
@@ -569,22 +643,23 @@ function renderAspect(panel, device) {
   panel.append(previewSection);
 }
 
-function aspectFromMode(mode, fallback) {
-  const match = String(mode || "").match(/(\d{3,4})\s*x\s*(\d{3,4})/i);
+function aspectFromMode(mode, sdAspect) {
+  const match = String(mode || "").match(/(\d{3,4})\s*x\s*(\d{3,4})\s*([ip])?/i);
   if (match) {
     const width = Number(match[1]);
     const height = Number(match[2]);
     if (width > 0 && height > 0) {
       // SD raster dimensions do not express display aspect; use the device's
       // SD input/output aspect selection when it is available.
-      if (width === 720 && (height === 480 || height === 576)) {
-        return {ratio: aspectValue(fallback, width / height), label: fallback || `${width}×${height}`};
+      if (width === 720 && (height === 480 || height === 576) && match[3]?.toLowerCase() === "i") {
+        const ratio = aspectValue(sdAspect, 4 / 3);
+        return {ratio, label: ratioText(ratio)};
       }
       return {ratio: width / height, label: `${width}×${height} (${ratioText(width / height)})`};
     }
   }
-  const ratio = aspectValue(fallback, 16 / 9);
-  return {ratio, label: fallback || `${ratioText(ratio)} (estimated)`};
+  const ratio = 16 / 9;
+  return {ratio, label: `${ratioText(ratio)} (estimated)`};
 }
 
 function aspectValue(value, fallback = 16 / 9) {
@@ -614,7 +689,11 @@ function aspectOutputBehavior(code, contentRatio, outputRatio) {
     case 2: return {kind: "crop", align: "start", contentRatio};
     case 3: return {kind: "crop", align: "end", contentRatio};
     case 4: return {kind: "fit", contentRatio: 16 / 9};
-    case 5: return {kind: "stretch", contentRatio: outputRatio, stretchX: outputRatio / contentRatio};
+    case 5:
+      // Captures at 16:9 show Stretch matching the top or left crop,
+      // with both narrower and wider input image overrides.
+      if (outputRatio === 16 / 9) return {kind: "crop", align: "start", contentRatio};
+      return {kind: "stretch", contentRatio: outputRatio, stretchX: outputRatio / contentRatio};
     default: return {kind: "fit", contentRatio};
   }
 }
@@ -729,7 +808,7 @@ function renderGraticules(panel, device) {
     0, 100, device, "/api/hx/graticules/st-vert-start", "value", "MD-HX Safe Title vertical start", 0.5);
   numberField(grid, "ST Vert End (%)", "hx-graticule-st-vert-end", device.configuration?.graticules?.safe_title_vertical_end_percent,
     0, 100, device, "/api/hx/graticules/st-vert-end", "value", "MD-HX Safe Title vertical end", 0.5);
-  note(grid, "Safe Action, Safe Title, and Centre Cross use bit 0 at bytes 0x50, 0x55, and 0x5a. Their colors use bits 1–5 at those bytes. Outside SA Color uses bits 3–7 at byte 0x5b. SA geometry uses bytes 0x51–0x54; ST Horz Start, Vert Start, Horz End, and Vert End use bytes 0x56–0x59 in 0.5% units. Writes preserve other graticule fields.");
+  note(grid, "Safe Action, Safe Title, and Centre Cross use bit 0 at bytes 0x50, 0x55, and 0x5a. Their colors use bits 1–5 at those bytes. Outside SA Color uses bits 0–4 at byte 0x5b: None is raw 0 and the remaining menu choices map to raw 8–31. SA geometry uses bytes 0x51–0x54; ST Horz Start, Vert Start, Horz End, and Vert End use bytes 0x56–0x59 in 0.5% units. Writes preserve other graticule fields.");
   panel.append(grid);
 }
 
@@ -775,7 +854,7 @@ function renderAudioMeters(panel, device) {
     Array.from({length: 12}, (_, i) => (i + 1) * 2));
   audioMeterNumberField(grid, "Margin (%)", "hx-audio-meter-margin", config.margin_percent,
     0, 25, 0.5, device, "margin_percent", "MD-HX meter margin");
-  note(grid, "Audio Meter controls use masked decimctl writes with fresh readback. Thresholds and margin follow the manual’s half-step ranges.");
+  note(grid, "Thresholds and margin can be set in half steps.");
   panel.append(grid);
 }
 
@@ -792,9 +871,14 @@ function renderTextOverlays(panel, device) {
     config.input_format_foreground_code, device,
     "/api/hx/input-format-foreground", "code", "MD-HX input-format foreground colour");
   const inputBackgroundOptions = config.input_format_background_options || [];
-  if (inputBackgroundOptions.length) selectField(grid, "Input Format Background Colour", "hx-input-format-background", inputBackgroundOptions,
-    config.input_format_background_code, device,
-    "/api/hx/input-format-background", "code", "MD-HX input-format background colour");
+  if (inputBackgroundOptions.length) {
+    const menuCodeAvailable = Number.isInteger(config.input_format_background_option_code);
+    const options = menuCodeAvailable ? inputBackgroundOptions : inputBackgroundOptions.slice(0, LEGACY_BACKGROUND_CODES.length);
+    selectField(grid, "Input Format Background Colour", "hx-input-format-background", options,
+      backgroundMenuIndex(config, "input_format_background_option_code", "input_format_background_code"), device,
+      "/api/hx/input-format-background", "code", "MD-HX input-format background colour", {},
+      menuCodeAvailable ? null : LEGACY_BACKGROUND_CODES);
+  }
   selectField(grid, "Text Overlay Enable", "hx-umd-enabled", ["Off", "On"],
     Number(Boolean(config.umd_enabled)), device,
     "/api/hx/umd-enabled", "enabled", "MD-HX text overlay enable");
@@ -808,10 +892,12 @@ function renderTextOverlays(panel, device) {
     config.umd_foreground_code, device,
     "/api/hx/umd-foreground", "code", "MD-HX UMD foreground colour");
   const backgroundOptions = config.umd_background_options || [];
-  const backgroundCode = config.umd_background_code;
-  selectField(grid, "Text Background Colour", "hx-umd-background", backgroundOptions,
-    backgroundCode, device,
-    "/api/hx/umd-background", "code", "MD-HX UMD background colour");
+  const menuCodeAvailable = Number.isInteger(config.umd_background_option_code);
+  const options = menuCodeAvailable ? backgroundOptions : backgroundOptions.slice(0, LEGACY_BACKGROUND_CODES.length);
+  selectField(grid, "Text Background Colour", "hx-umd-background", options,
+    backgroundMenuIndex(config, "umd_background_option_code", "umd_background_code"), device,
+    "/api/hx/umd-background", "code", "MD-HX UMD background colour", {},
+    menuCodeAvailable ? null : LEGACY_BACKGROUND_CODES);
   const noSignalColors = config.no_signal_color_options || [];
   selectField(grid, "No Signal Foreground Colour", "hx-no-signal-foreground", noSignalColors,
     config.no_signal_foreground_code, device,
@@ -882,13 +968,15 @@ async function refresh() {
   if (state.writing) return;
   try {
     const response = await apiFetch("/api/status", { cache: "no-store" });
-    if (response.status === 401) throw new Error("API token required or rejected; enter it above and save for this session.");
+    if (response.status === 401) throw new Error("Network access passphrase required or rejected; enter it above and save for this session.");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const snapshot = await response.json();
     if (state.writing) return;
     state.snapshot = snapshot;
-    // Replacing a focused select closes its native menu during polling.
-    if (document.activeElement?.tagName === "SELECT") return;
+    // Do not rebuild the controls while the user is editing or choosing a
+    // native menu option. The status poll would otherwise replace
+    // focused text fields and dismiss dropdowns before the user can finish.
+    if (state.openSelectMenu || document.activeElement?.matches(EDITABLE_SELECTOR)) return;
     render();
   } catch (error) {
     byId("read-state").textContent = `Connection error: ${error.message}`;
@@ -898,7 +986,7 @@ async function refresh() {
 byId("device-select").addEventListener("change", event => { state.serial = event.target.value; state.tab = "Status"; render(); });
 byId("api-token").value = sessionStorage.getItem("decimator-net-api-token") || "";
 byId("save-api-token").addEventListener("click", () => {
-  const token = byId("api-token").value.trim();
+  const token = byId("api-token").value;
   if (token) sessionStorage.setItem("decimator-net-api-token", token);
   else sessionStorage.removeItem("decimator-net-api-token");
   refresh();
@@ -909,9 +997,22 @@ byId("clear-api-token").addEventListener("click", () => {
   refresh();
 });
 document.addEventListener("focusout", event => {
-  if (event.target?.tagName === "SELECT" && !state.writing) queueMicrotask(() => {
-    if (document.activeElement?.tagName !== "SELECT") render();
-  });
+  if (event.target?.matches(EDITABLE_SELECTOR) && !state.writing) setTimeout(() => {
+    if (!state.openSelectMenu && !state.writing && !document.activeElement?.matches(EDITABLE_SELECTOR)) render();
+  }, 250);
+});
+document.addEventListener("pointerdown", event => {
+  state.openSelectMenu = event.target?.matches("select.editable-select") ? event.target : null;
+});
+document.addEventListener("change", event => {
+  if (event.target === state.openSelectMenu) state.openSelectMenu = null;
+});
+document.addEventListener("keydown", event => {
+  if (event.target === state.openSelectMenu && ["Escape", "Enter", "Tab"].includes(event.key)) {
+    state.openSelectMenu = null;
+  } else if (event.target?.matches("select.editable-select") && ["ArrowDown", "ArrowUp", " ", "Enter"].includes(event.key)) {
+    state.openSelectMenu = event.target;
+  }
 });
 refresh();
-setInterval(refresh, 2000);
+setInterval(refresh, STATUS_REFRESH_INTERVAL_MS);

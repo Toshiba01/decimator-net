@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 
+import decimctl
 from decimator_net.control import set_hx_1080i_as_psf, set_hx_flip, set_hx_hdmi_output_source, set_hx_hdmi_output_type, set_hx_horizontal_filter, set_hx_input_format_background, set_hx_input_format_foreground, set_hx_input_format_overlay, set_hx_motion_detect_level, set_hx_output_1_loop, set_hx_output_3g_b, set_hx_sdi_output_source, set_hx_scaler_output_format, set_hx_scaler_reference, set_hx_scaler_source, set_hx_umd_background, set_hx_umd_foreground, set_lx_output_mode
 
 
@@ -66,7 +67,7 @@ class FakeDevice:
         self.registers.UMDForeground = code
 
     def set_hx_v2_umd_background(self, code):
-        self.registers.UMDBackground = code
+        self.registers.UMDBackground = decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_MENU_TO_RAW[code]
 
     def set_hx_v2_input_format_overlay(self, code):
         self.registers.input_format_overlay = code
@@ -75,7 +76,7 @@ class FakeDevice:
         self.registers.input_format_foreground = code
 
     def set_hx_v2_input_format_background(self, code):
-        self.registers.input_format_background = code
+        self.registers.input_format_background = decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_MENU_TO_RAW[code]
 
 
 class ControlTests(unittest.TestCase):
@@ -277,9 +278,9 @@ class ControlTests(unittest.TestCase):
         read_device.return_value = {"configuration": {"umd_foreground_code": 21}}
         set_hx_umd_foreground("CLD07151", 21)
         self.assertEqual(FakeDevice.registers.UMDForeground, 21)
-        read_device.return_value = {"configuration": {"umd_background_code": 17}}
+        read_device.return_value = {"configuration": {"umd_background_code": 24}}
         set_hx_umd_background("CLD07151", 17)
-        self.assertEqual(FakeDevice.registers.UMDBackground, 17)
+        self.assertEqual(FakeDevice.registers.UMDBackground, 24)
         read_device.return_value = {"configuration": {"umd_background_code": 8}}
         with self.assertRaisesRegex(RuntimeError, "did not retain"):
             set_hx_umd_background("CLD07151", 17)
@@ -310,9 +311,9 @@ class ControlTests(unittest.TestCase):
         read_device.return_value = {"configuration": {"input_format_foreground_code": 21}}
         set_hx_input_format_foreground("CLD07151", 21)
         self.assertEqual(FakeDevice.registers.input_format_foreground, 21)
-        read_device.return_value = {"configuration": {"input_format_background_code": 17}}
+        read_device.return_value = {"configuration": {"input_format_background_code": 24}}
         set_hx_input_format_background("CLD07151", 17)
-        self.assertEqual(FakeDevice.registers.input_format_background, 17)
+        self.assertEqual(FakeDevice.registers.input_format_background, 24)
         read_device.return_value = {"configuration": {"input_format_background_code": 8}}
         with self.assertRaisesRegex(RuntimeError, "did not retain"):
             set_hx_input_format_background("CLD07151", 17)

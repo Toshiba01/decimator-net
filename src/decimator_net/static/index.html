@@ -16,15 +16,12 @@
           <legend>Available Devices = <span id="device-count">Scanning…</span></legend>
           <label class="sr-only" for="device-select">Available devices</label>
           <select id="device-select"><option>Scanning…</option></select>
-          <div class="actions">
-            <button type="button" disabled title="Load Defaults is not mapped yet">Load Defaults</button>
-            <button type="button" disabled title="Firmware updates are not available">Update Firmware</button>
-          </div>
           <div class="api-token-row">
-            <label for="api-token">Remote API token</label>
-            <input id="api-token" type="password" autocomplete="off" spellcheck="false" placeholder="Only needed for a protected remote service">
+            <label for="api-token">Network access passphrase</label>
+            <input id="api-token" type="password" autocomplete="off" spellcheck="false" placeholder="Enter the service passphrase for remote access">
             <button id="save-api-token" type="button">Save for this session</button>
             <button id="clear-api-token" type="button">Clear</button>
+            <small class="api-token-help">Use any printable ASCII passphrase; there is no minimum length or complexity rule. HTTP is not encrypted, so use only a trusted private network or TLS.</small>
           </div>
         </fieldset>
         <div class="brand"><img src="/squashed-spider.svg" alt="Placeholder illustration of a squashed spider"><span>UNOFFICIAL PROJECT</span><small>Not affiliated with Decimator Design</small></div>

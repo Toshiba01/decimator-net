@@ -89,12 +89,16 @@ def hx_configuration(registers, snapshot=None):
         "umd_foreground_code": bytes(registers)[0x46] & 0x1f,
         "umd_foreground_options": list(decimctl.protocol.CPA_HX_V2_UMD_FOREGROUNDS),
         "umd_background_code": bytes(registers)[0x47] & 0x1f,
+        "umd_background_option_code": decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_RAW_TO_MENU.get(
+            bytes(registers)[0x47] & 0x1f, -1),
         "umd_background_options": list(decimctl.protocol.CPA_HX_V2_UMD_BACKGROUNDS),
         "input_format_overlay_code": bytes(registers)[0x40] & 3,
         "input_format_overlay_options": list(decimctl.protocol.CPA_HX_V2_INPUT_FORMAT_OVERLAY_OPTIONS),
         "input_format_foreground_code": bytes(registers)[0x41] & 0x1f,
         "input_format_foreground_options": list(decimctl.protocol.CPA_HX_V2_UMD_FOREGROUNDS),
         "input_format_background_code": bytes(registers)[0x42] & 0x1f,
+        "input_format_background_option_code": decimctl.protocol.CPA_HX_V2_UMD_BACKGROUND_RAW_TO_MENU.get(
+            bytes(registers)[0x42] & 0x1f, -1),
         "input_format_background_options": list(decimctl.protocol.CPA_HX_V2_UMD_BACKGROUNDS),
         "no_signal_foreground_code": int(registers.NoSignalForeground) & 7,
         "no_signal_background_code": int(registers.NoSignalBackground) & 7,
@@ -148,9 +152,12 @@ def hx_configuration(registers, snapshot=None):
                 ) - decimctl.protocol.CPA_HX_V2_GRATICULE_COLOR_CODE_BASE,
             "centre_cross_color_options": list(decimctl.protocol.CPA_HX_V2_GRATICULE_COLORS),
             "outside_safe_action_color_code": (
-                (bytes(registers)[decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_COLOR_OFFSET]
-                 & decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_COLOR_MASK)
-                >> decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_COLOR_SHIFT
+                decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_RAW_TO_MENU.get(
+                    (bytes(registers)[decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_COLOR_OFFSET]
+                     & decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_COLOR_MASK)
+                    >> decimctl.protocol.CPA_HX_V2_GRATICULE_OUTSIDE_SAFE_ACTION_COLOR_SHIFT,
+                    255,
+                )
             ),
             "outside_safe_action_color_options": list(decimctl.protocol.CPA_HX_V2_GRATICULE_COLORS),
             "safe_action_vertical_start_percent": (
@@ -217,9 +224,13 @@ def read_device(serial, model):
         snapshot = (decimctl.status_snapshot(device, registers)
                     if hasattr(decimctl, "status_snapshot") else None)
         observed_at = utc_now()
+        custom_name = getattr(device, "custom_name", None)
         return {
             "serial": serial,
             "model": (snapshot or {}).get("model", decoded(device.desc) or model),
+            # Older released decimctl versions do not expose the USB EEPROM
+            # custom name; keep status compatible while newer versions do.
+            "custom_name": decoded(custom_name) if custom_name else "",
             "firmware": (snapshot or {}).get("firmware_version", f"{registers.version_major}.{registers.version_minor}"),
             "register_version": f"{registers.version_major}.{registers.version_minor}",
             "online": True,

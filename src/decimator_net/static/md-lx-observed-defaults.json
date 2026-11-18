@@ -1,0 +1,15 @@
+{
+  "format": "decimator-net-profile",
+  "version": 1,
+  "model": "MD-LX",
+  "name": "Observed MD-LX mapped settings after Load Defaults (2026-11-18)",
+  "steps": [
+    {
+      "control": "/api/lx/output-mode",
+      "payload": {
+        "mode": 0
+      }
+    }
+  ],
+  "warnings": []
+}
