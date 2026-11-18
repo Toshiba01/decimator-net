@@ -1,11 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "decimator-net"
 version = "0.1.1"
 description = "Local status collector and web panel for Decimator MD-HX and MD-LX"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["decimctl==0.4+decimatornet.1"]
 

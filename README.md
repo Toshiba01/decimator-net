@@ -80,3 +80,8 @@ Companion connection.
 - [Control coverage and known gaps](docs/control-coverage.md)
 - [JSON profile format](docs/config-profile-format.md)
 - [Unofficial Companion module](https://github.com/jquyatt/companion-module-decimator-net)
+
+## License
+
+The decimator-net service code is licensed under [Apache License 2.0](LICENSE).
+Third-party software and manufacturer reference documents retain their own terms.
