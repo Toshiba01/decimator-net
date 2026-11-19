@@ -1,3 +1,5 @@
+<p align="center"><img src="src/decimator_net/static/squashed-spider.svg" width="240" alt="The decimator-net squashed spider mascot"></p>
+
 # decimator-net
 
 **decimator-net is an unofficial web control panel for Decimator MD-HX V2 and
@@ -41,7 +43,7 @@ containing `wheelhouse/`. The bundle includes the tested decimctl build.
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --find-links ./wheelhouse decimator-net==0.1.1
+python -m pip install --no-index --find-links ./wheelhouse decimator-net==0.1.2
 decimator-web
 ```
 
