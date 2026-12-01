@@ -20,6 +20,7 @@ from .control import set_hx_safe_title_vertical_start
 from .control import set_hx_safe_title_vertical_end
 from .control import set_hx_graticule_16_9_lb_on_4_3, set_hx_graticule_4_3_pb_on_16_9, set_hx_graticule_anamorphic
 from .control import set_hx_1080i_as_psf, set_hx_audio_meter, set_hx_audio_pair, set_hx_auto_save, set_hx_centre_cross_graticule, set_hx_centre_cross_graticule_color, set_hx_flip, set_hx_hdmi_output_source, set_hx_hdmi_output_type, set_hx_horizontal_filter, set_hx_input_format_background, set_hx_input_format_foreground, set_hx_input_format_overlay, set_hx_input_image_aspect, set_hx_lcd_off_time, set_hx_motion_detect_level, set_hx_no_signal_color, set_hx_output_1_loop, set_hx_output_3g_b, set_hx_output_image_aspect, set_hx_outside_safe_action_graticule_color, set_hx_overlay_target, set_hx_return_to_status_time, set_hx_safe_action_graticule, set_hx_safe_action_graticule_color, set_hx_safe_action_horizontal_end, set_hx_safe_action_horizontal_start, set_hx_safe_action_vertical_end, set_hx_safe_action_vertical_start, set_hx_safe_title_graticule, set_hx_safe_title_graticule_color, set_hx_sdi_output_source, set_hx_scaler_output_format, set_hx_scaler_reference, set_hx_scaler_source, set_hx_sd_input_aspect, set_hx_sd_output_aspect, set_hx_test_audio, set_hx_tpg_enabled, set_hx_tpg_pattern, set_hx_umd_background, set_hx_umd_enabled, set_hx_umd_foreground, set_hx_umd_text, set_lx_output_mode
+from .control import set_mv_layout, set_mv_num_windows, set_mv_window_source
 from .profiles import export_profile
 
 
@@ -65,6 +66,9 @@ class SnapshotStore:
             raise ValueError("fixture preview cannot write to hardware")
         actions = {
             "/api/lx/output-mode": set_lx_output_mode,
+            "/api/mv/num-windows": set_mv_num_windows,
+            "/api/mv/layout": set_mv_layout,
+            "/api/mv/window-source": lambda serial, value: set_mv_window_source(serial, value["window"], value["code"]),
             "/api/hx/hdmi-output-source": set_hx_hdmi_output_source,
             "/api/hx/hdmi-output-type": set_hx_hdmi_output_type,
             "/api/hx/sdi-output-source": set_hx_sdi_output_source,
@@ -134,10 +138,12 @@ class SnapshotStore:
                 or type(profile.get("version")) is not int or profile["version"] != 1):
             raise ValueError("unsupported configuration profile format or version")
         model = profile.get("model")
-        if model not in ("MD-HX", "MD-LX"):
-            raise ValueError("profile model must be MD-HX or MD-LX")
         snapshot = self.get()
         device = next((item for item in snapshot.get("devices", []) if item.get("serial") == serial), None)
+        # A multiviewer profile carries the reported model string of the selected multiviewer.
+        multiviewer = bool(device and device.get("online") and device.get("family") == "multiviewer")
+        if model not in ("MD-HX", "MD-LX") and not (multiviewer and isinstance(model, str) and model):
+            raise ValueError("profile model must be MD-HX or MD-LX")
         if not device or not device.get("online"):
             raise ValueError("selected device is not online")
         if device.get("model") != model:
@@ -168,15 +174,18 @@ class SnapshotStore:
             "/api/hx/umd-foreground", "/api/hx/umd-background", "/api/hx/input-format-overlay",
             "/api/hx/input-format-foreground", "/api/hx/input-format-background",
             "/api/hx/horizontal-flip", "/api/hx/vertical-flip", "/api/hx/horizontal-filter",
-            "/api/hx/motion-detect-level",
+            "/api/hx/motion-detect-level", "/api/mv/num-windows", "/api/mv/layout",
+            "/api/mv/window-source",
         }
+        mv_paths = {"/api/mv/num-windows", "/api/mv/layout", "/api/mv/window-source"}
         seen = set()
         for step in steps:
             if not isinstance(step, dict) or set(step) != {"control", "payload"}:
                 raise ValueError("each profile step must have only control and payload")
             path, payload = step["control"], step["payload"]
             if (not isinstance(path, str) or path not in allowed_paths
-                    or (model == "MD-LX") != (path == "/api/lx/output-mode")):
+                    or multiviewer != (path in mv_paths)
+                    or (not multiviewer and (model == "MD-LX") != (path == "/api/lx/output-mode"))):
                 raise ValueError(f"control {path!r} is not available for profile model {model}")
             if not isinstance(payload, dict) or "serial" in payload:
                 raise ValueError("profile step payload must be an object without serial")
@@ -196,6 +205,11 @@ class SnapshotStore:
                     if type(pair) is not int:
                         raise ValueError("audio pair must be an integer")
                     identity = (path, output, pair)
+            elif path == "/api/mv/window-source":
+                window = payload.get("window")
+                if type(window) is not int:
+                    raise ValueError("multiviewer window must be an integer")
+                identity = (path, window)
             if identity in seen:
                 raise ValueError(f"duplicate control in profile: {path}")
             seen.add(identity)
@@ -226,6 +240,7 @@ def control_value(path, payload):
     if path == "/api/hx/test-audio": return [payload.get("output"), payload.get("code")]
     if path == "/api/hx/audio-pair": return {key: payload.get(key) for key in ("output", "pair", "code")}
     if path == "/api/hx/umd-text": return payload.get("text")
+    if path == "/api/mv/window-source": return {key: payload.get(key) for key in ("window", "code")}
     if path in {"/api/hx/scaler-output-format", "/api/hx/hdmi-output-type", "/api/hx/tpg-pattern",
                 "/api/hx/lcd-off-time", "/api/hx/return-to-status-time", "/api/hx/aspect-sd-in",
                 "/api/hx/aspect-sd-out", "/api/hx/aspect-image-in", "/api/hx/aspect-image-out",
@@ -233,7 +248,8 @@ def control_value(path, payload):
                 "/api/hx/graticules/centre-cross-color", "/api/hx/graticules/outside-safe-action-color",
                 "/api/hx/umd-foreground", "/api/hx/umd-background", "/api/hx/input-format-overlay",
                 "/api/hx/input-format-foreground", "/api/hx/input-format-background",
-                "/api/hx/no-signal-foreground", "/api/hx/no-signal-background", "/api/hx/horizontal-filter"}:
+                "/api/hx/no-signal-foreground", "/api/hx/no-signal-background", "/api/hx/horizontal-filter",
+                "/api/mv/num-windows", "/api/mv/layout"}:
         return payload.get("code")
     if path in {"/api/hx/auto-save", "/api/hx/umd-enabled", "/api/hx/1080i-as-psf",
                 "/api/hx/output-1-loop", "/api/hx/tpg-enabled", "/api/hx/horizontal-flip",
@@ -328,7 +344,7 @@ def handler_for(store, api_token=None):
                     return
                 self.respond(json.dumps(result).encode(), "application/json; charset=utf-8", status)
                 return
-            if path not in {"/api/lx/output-mode", "/api/hx/hdmi-output-source", "/api/hx/hdmi-output-type", "/api/hx/sdi-output-source", "/api/hx/output-3g-b", "/api/hx/output-1-loop", "/api/hx/1080i-as-psf", "/api/hx/scaler-output-format", "/api/hx/scaler-source", "/api/hx/scaler-reference", "/api/hx/tpg-enabled", "/api/hx/tpg-pattern", "/api/hx/overlay-target", "/api/hx/audio-meters", "/api/hx/test-audio", "/api/hx/audio-pair", "/api/hx/no-signal-foreground", "/api/hx/no-signal-background", "/api/hx/auto-save", "/api/hx/lcd-off-time", "/api/hx/return-to-status-time", "/api/hx/aspect-sd-in", "/api/hx/aspect-sd-out", "/api/hx/aspect-image-in", "/api/hx/aspect-image-out", "/api/hx/graticules/safe-action", "/api/hx/graticules/16-9-lb-on-4-3", "/api/hx/graticules/4-3-pb-on-16-9", "/api/hx/graticules/anamorphic", "/api/hx/graticules/safe-title", "/api/hx/graticules/centre-cross", "/api/hx/graticules/safe-action-color", "/api/hx/graticules/safe-title-color", "/api/hx/graticules/centre-cross-color", "/api/hx/graticules/outside-safe-action-color", "/api/hx/graticules/sa-vert-start", "/api/hx/graticules/sa-horz-start", "/api/hx/graticules/sa-horz-end", "/api/hx/graticules/sa-vert-end", "/api/hx/graticules/st-horz-start", "/api/hx/graticules/st-horz-end", "/api/hx/graticules/st-vert-start", "/api/hx/graticules/st-vert-end", "/api/hx/umd-enabled", "/api/hx/umd-text", "/api/hx/umd-foreground", "/api/hx/umd-background", "/api/hx/input-format-overlay", "/api/hx/input-format-foreground", "/api/hx/input-format-background", "/api/hx/horizontal-flip", "/api/hx/vertical-flip", "/api/hx/horizontal-filter", "/api/hx/motion-detect-level"}:
+            if path not in {"/api/lx/output-mode", "/api/hx/hdmi-output-source", "/api/hx/hdmi-output-type", "/api/hx/sdi-output-source", "/api/hx/output-3g-b", "/api/hx/output-1-loop", "/api/hx/1080i-as-psf", "/api/hx/scaler-output-format", "/api/hx/scaler-source", "/api/hx/scaler-reference", "/api/hx/tpg-enabled", "/api/hx/tpg-pattern", "/api/hx/overlay-target", "/api/hx/audio-meters", "/api/hx/test-audio", "/api/hx/audio-pair", "/api/hx/no-signal-foreground", "/api/hx/no-signal-background", "/api/hx/auto-save", "/api/hx/lcd-off-time", "/api/hx/return-to-status-time", "/api/hx/aspect-sd-in", "/api/hx/aspect-sd-out", "/api/hx/aspect-image-in", "/api/hx/aspect-image-out", "/api/hx/graticules/safe-action", "/api/hx/graticules/16-9-lb-on-4-3", "/api/hx/graticules/4-3-pb-on-16-9", "/api/hx/graticules/anamorphic", "/api/hx/graticules/safe-title", "/api/hx/graticules/centre-cross", "/api/hx/graticules/safe-action-color", "/api/hx/graticules/safe-title-color", "/api/hx/graticules/centre-cross-color", "/api/hx/graticules/outside-safe-action-color", "/api/hx/graticules/sa-vert-start", "/api/hx/graticules/sa-horz-start", "/api/hx/graticules/sa-horz-end", "/api/hx/graticules/sa-vert-end", "/api/hx/graticules/st-horz-start", "/api/hx/graticules/st-horz-end", "/api/hx/graticules/st-vert-start", "/api/hx/graticules/st-vert-end", "/api/hx/umd-enabled", "/api/hx/umd-text", "/api/hx/umd-foreground", "/api/hx/umd-background", "/api/hx/input-format-overlay", "/api/hx/input-format-foreground", "/api/hx/input-format-background", "/api/hx/horizontal-flip", "/api/hx/vertical-flip", "/api/hx/horizontal-filter", "/api/hx/motion-detect-level", "/api/mv/num-windows", "/api/mv/layout", "/api/mv/window-source"}:
                 self.send_error(404)
                 return
             if (self.headers.get("Content-Type", "").split(";", 1)[0].strip() != "application/json"
@@ -342,7 +358,7 @@ def handler_for(store, api_token=None):
                 payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict) or not isinstance(payload.get("serial"), str):
                     raise ValueError("serial is required")
-                value = (payload.get("mode") if path == "/api/lx/output-mode" else {"field": payload.get("field"), "value": payload.get("value")} if path == "/api/hx/audio-meters" else payload.get("value") if path in {"/api/hx/graticules/sa-vert-start", "/api/hx/graticules/sa-horz-start", "/api/hx/graticules/sa-horz-end", "/api/hx/graticules/sa-vert-end", "/api/hx/graticules/st-horz-start", "/api/hx/graticules/st-horz-end", "/api/hx/graticules/st-vert-start", "/api/hx/graticules/st-vert-end"} else [payload.get("output"), payload.get("code")] if path == "/api/hx/test-audio" else {"output": payload.get("output"), "pair": payload.get("pair"), "code": payload.get("code")} if path == "/api/hx/audio-pair" else payload.get("text") if path == "/api/hx/umd-text" else payload.get("code") if path in {"/api/hx/scaler-output-format", "/api/hx/hdmi-output-type", "/api/hx/tpg-pattern", "/api/hx/lcd-off-time", "/api/hx/return-to-status-time", "/api/hx/aspect-sd-in", "/api/hx/aspect-sd-out", "/api/hx/aspect-image-in", "/api/hx/aspect-image-out", "/api/hx/graticules/safe-action-color", "/api/hx/graticules/safe-title-color", "/api/hx/graticules/centre-cross-color", "/api/hx/graticules/outside-safe-action-color", "/api/hx/umd-foreground", "/api/hx/umd-background", "/api/hx/input-format-overlay", "/api/hx/input-format-foreground", "/api/hx/input-format-background", "/api/hx/no-signal-foreground", "/api/hx/no-signal-background", "/api/hx/horizontal-filter"} else payload.get("enabled") if path in {"/api/hx/auto-save", "/api/hx/umd-enabled", "/api/hx/1080i-as-psf", "/api/hx/output-1-loop", "/api/hx/tpg-enabled", "/api/hx/horizontal-flip", "/api/hx/vertical-flip", "/api/hx/graticules/safe-action", "/api/hx/graticules/safe-title", "/api/hx/graticules/centre-cross"} else payload.get("level") if path in {"/api/hx/output-3g-b", "/api/hx/motion-detect-level"} else payload.get("target") if path == "/api/hx/overlay-target" else payload.get("reference") if path == "/api/hx/scaler-reference" else payload.get("source"))
+                value = ({"window": payload.get("window"), "code": payload.get("code")} if path == "/api/mv/window-source" else payload.get("mode") if path == "/api/lx/output-mode" else {"field": payload.get("field"), "value": payload.get("value")} if path == "/api/hx/audio-meters" else payload.get("value") if path in {"/api/hx/graticules/sa-vert-start", "/api/hx/graticules/sa-horz-start", "/api/hx/graticules/sa-horz-end", "/api/hx/graticules/sa-vert-end", "/api/hx/graticules/st-horz-start", "/api/hx/graticules/st-horz-end", "/api/hx/graticules/st-vert-start", "/api/hx/graticules/st-vert-end"} else [payload.get("output"), payload.get("code")] if path == "/api/hx/test-audio" else {"output": payload.get("output"), "pair": payload.get("pair"), "code": payload.get("code")} if path == "/api/hx/audio-pair" else payload.get("text") if path == "/api/hx/umd-text" else payload.get("code") if path in {"/api/hx/scaler-output-format", "/api/hx/hdmi-output-type", "/api/hx/tpg-pattern", "/api/hx/lcd-off-time", "/api/hx/return-to-status-time", "/api/hx/aspect-sd-in", "/api/hx/aspect-sd-out", "/api/hx/aspect-image-in", "/api/hx/aspect-image-out", "/api/hx/graticules/safe-action-color", "/api/hx/graticules/safe-title-color", "/api/hx/graticules/centre-cross-color", "/api/hx/graticules/outside-safe-action-color", "/api/hx/umd-foreground", "/api/hx/umd-background", "/api/hx/input-format-overlay", "/api/hx/input-format-foreground", "/api/hx/input-format-background", "/api/hx/no-signal-foreground", "/api/hx/no-signal-background", "/api/hx/horizontal-filter", "/api/mv/num-windows", "/api/mv/layout"} else payload.get("enabled") if path in {"/api/hx/auto-save", "/api/hx/umd-enabled", "/api/hx/1080i-as-psf", "/api/hx/output-1-loop", "/api/hx/tpg-enabled", "/api/hx/horizontal-flip", "/api/hx/vertical-flip", "/api/hx/graticules/safe-action", "/api/hx/graticules/safe-title", "/api/hx/graticules/centre-cross"} else payload.get("level") if path in {"/api/hx/output-3g-b", "/api/hx/motion-detect-level"} else payload.get("target") if path == "/api/hx/overlay-target" else payload.get("reference") if path == "/api/hx/scaler-reference" else payload.get("source"))
                 result = store.apply_control(path, payload["serial"], value)
             except ValueError as exc:
                 self.respond(json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8", 400)

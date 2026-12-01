@@ -1,5 +1,6 @@
 const HX_TABS = ["Status", "Control", "Scaling/TPG", "Aspect", "Audio", "Audio Meters", "Graticules", "Text Overlays", "Setup"];
 const LX_TABS = ["Status", "Control", "Setup"];
+const MV_TABS = ["Status", "Multiview", "Setup"];
 const state = { snapshot: null, serial: null, tab: "Status", writing: false, aspectPreview: true, openSelectMenu: null };
 const EDITABLE_SELECTOR = 'input, select, textarea, [contenteditable="true"]';
 const STATUS_REFRESH_INTERVAL_MS = 250;
@@ -301,8 +302,1144 @@ function note(grid, text) { grid.append(element("p", "note", text)); }
 function currentDevice() { return state.snapshot?.devices?.find(d => d.serial === state.serial) || null; }
 function display(input) { return input?.display ?? "—"; }
 function titleCase(value) { return value ? value.replaceAll("_", " ").replace(/\b\w/g, c => c.toUpperCase()).replace(/\bHdmi\b/g, "HDMI").replace(/\bSdi\b/g, "SDI") : null; }
+// Snapshots written before multiviewer support have no family key; those
+// devices are converters. The model string is whatever the USB device
+// reports, so multiviewers are recognised by family and never by model name.
+function isMultiviewer(device) { return device?.family === "multiviewer"; }
+
+function renderMultiviewerStatus(panel, device) {
+  const grid = element("div", "form-grid");
+  const config = device.configuration || {};
+  field(grid, "Custom Name", device.custom_name || "");
+  field(grid, "Model", device.model);
+  field(grid, "Firmware Version", device.firmware);
+  if (config.device_type !== null && config.device_type !== undefined) field(grid, "Device Type", config.device_type);
+  if (config.max_windows !== null && config.max_windows !== undefined) field(grid, "Maximum Windows", config.max_windows);
+  note(grid, "Input status is not mapped for multiviewers yet, so no SDI or HDMI input rows are shown.");
+  panel.append(grid);
+}
+
+function mvCodeField(grid, labelText, id, code, maximum, device, url, success) {
+  // The options are the raw register codes. Their meanings on the hardware
+  // are not mapped, so no names are attached to them.
+  if (Number.isInteger(maximum) && maximum >= 0 && Number.isInteger(code) && code >= 0 && code <= maximum) {
+    selectField(grid, labelText, id, Array.from({length: maximum + 1}, (_, index) => String(index)),
+      code, device, url, "code", success);
+  } else field(grid, labelText, code);
+}
+
+// Fallback for snapshots that do not carry the layout names: the plain code
+// selects, with no names attached to the numbers.
+function renderMultiviewCodes(panel, device) {
+  const grid = element("div", "form-grid");
+  const config = device.configuration || {};
+  heading(grid, "Multiview");
+  if (config.max_windows !== null && config.max_windows !== undefined) field(grid, "Maximum Windows", config.max_windows);
+  mvCodeField(grid, "Number of Windows Code", "mv-num-windows-code", config.num_windows_code,
+    config.num_windows_code_max, device, "/api/mv/num-windows", "Multiviewer number-of-windows code");
+  mvCodeField(grid, "Multiview Layout Code", "mv-layout-code", config.mv_layout_code,
+    config.mv_layout_code_max, device, "/api/mv/layout", "Multiviewer layout code");
+  note(grid, "These values are the device's stored codes. Their names are not mapped yet, so the raw numbers are shown and a code number should not be read as a window count or a layout name. Each write is verified by a fresh register read.");
+  panel.append(grid);
+}
+
+// ---------------------------------------------------------------------------
+// Multiview tab: layout picker, input stage and local layout designer.
+//
+// What is known comes from Decimator's public manuals and the open-source
+// decimctl register layout; none of it has been checked on a unit. Window
+// count, layout and input codes are taken to be the manual's menu number
+// minus one. Custom layouts 9 to 30 live inside the unit and cannot be read,
+// and there is no known command for sending window coordinates, so the
+// designer only saves designs in this browser.
+// ---------------------------------------------------------------------------
+const MV_DESIGN_FORMAT = "decimator-net-mv-design";
+const MV_DESIGN_COLLECTION_FORMAT = "decimator-net-mv-designs";
+const MV_DESIGN_VERSION = 1;
+const MV_DESIGN_STORAGE_KEY = "decimator-net-mv-designs";
+const MV_MODES = {"1920x1080": [1920, 1080], "1280x720": [1280, 720], "720x480": [720, 480], "720x576": [720, 576]};
+const MV_MODE_NAMES = Object.keys(MV_MODES);
+const MV_MAX_WINDOWS = 16;
+const MV_MIN_SIZE = 16;
+const MV_FINE_SNAP = 2;
+const MV_COARSE_SNAP = 20;
+const MV_FIRST_CUSTOM_SLOT = 9;
+const MV_LAST_CUSTOM_SLOT = 30;
+const MV_NAME_MAX = 40;
+const MV_NOTICE_MS = 10000;
+const MV_HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+// Per-device page state. It lives here, not in the DOM, because the panel is
+// rebuilt on every status poll.
+const mvUi = new Map();
+// Pointers (and a held Space key) that went down inside the Multiview page.
+// While any is active render() is deferred, so a poll can neither interrupt a
+// drag nor replace a button between press and release.
+const mvPointer = {ids: new Set(), keyHeld: false, renderPending: false, lastEvent: 0};
+let mvSwap = null;
+let mvSuppressClick = false;
+let mvDesignCache = null;
+// The control that had keyboard focus when a re-render could not give it
+// back (it was disabled during a write); retried on the following renders.
+let mvLostFocus = null;
+
+function mvUiFor(serial) {
+  if (!mvUi.has(serial)) mvUi.set(serial, {selectedWindow: 1, notice: null, design: null, drag: null, confirmDelete: null});
+  return mvUi.get(serial);
+}
+function mvClamp(value, minimum, maximum) { return Math.max(minimum, Math.min(maximum, value)); }
+function mvEven(value) { return Math.round(value / 2) * 2; }
+function mvMaxWindows(config) {
+  return Number.isInteger(config?.max_windows) && config.max_windows >= 1 && config.max_windows <= MV_MAX_WINDOWS
+    ? config.max_windows : MV_MAX_WINDOWS;
+}
+function mvWindowCount(config) {
+  const code = config?.num_windows_code;
+  return Number.isInteger(code) && code >= 0 && code < MV_MAX_WINDOWS ? code + 1 : null;
+}
+function mvWindowsLabel(count) { return count === 1 ? "1 window" : `${count} windows`; }
+
+// --- Arrangements, as [x, y, width, height] fractions of the frame ---------
+function mvGridRects(columns, rows, x0 = 0, y0 = 0, width = 1, height = 1) {
+  const rects = [];
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      rects.push([x0 + column * width / columns, y0 + row * height / rows, width / columns, height / rows]);
+    }
+  }
+  return rects;
+}
+// Layout 1 for each window count, transcribed from the diagram in the public
+// DMON-16S control panel manual. Schematic, window 1 first.
+function mvDefaultRects(count) {
+  const grid = mvGridRects;
+  switch (count) {
+    case 1: return [[0, 0, 1, 1]];
+    case 2: return grid(2, 1);
+    case 3: return [[0, 0, 2 / 3, 1], [2 / 3, 0, 1 / 3, 1 / 2], [2 / 3, 1 / 2, 1 / 3, 1 / 2]];
+    case 4: return grid(2, 2);
+    case 5: return [[1 / 4, 0, 1 / 2, 1], [0, 0, 1 / 4, 1 / 2], [3 / 4, 0, 1 / 4, 1 / 2], [0, 1 / 2, 1 / 4, 1 / 2], [3 / 4, 1 / 2, 1 / 4, 1 / 2]];
+    case 6: return [...grid(2, 1, 0, 0, 1, 2 / 3), ...grid(4, 1, 0, 2 / 3, 1, 1 / 3)];
+    case 7: return [...grid(3, 1, 0, 0, 1, 1 / 2), ...grid(4, 1, 0, 1 / 2, 1, 1 / 2)];
+    case 8: return grid(4, 2);
+    case 9: return grid(3, 3);
+    case 10: return [...grid(2, 1, 0, 0, 1, 1 / 2), ...grid(4, 2, 0, 1 / 2, 1, 1 / 2)];
+    case 11: return [...grid(3, 1, 0, 0, 1, 1 / 3), ...grid(4, 2, 0, 1 / 3, 1, 2 / 3)];
+    case 12: return grid(4, 3);
+    case 13: return [[1 / 4, 0, 1 / 2, 1 / 2], [0, 0, 1 / 4, 1 / 4], [3 / 4, 0, 1 / 4, 1 / 4], [0, 1 / 4, 1 / 4, 1 / 4], [3 / 4, 1 / 4, 1 / 4, 1 / 4],
+      ...grid(4, 2, 0, 1 / 2, 1, 1 / 2)];
+    case 14: return [[0, 0, 1 / 2, 1 / 2], [1 / 2, 0, 1 / 2, 1 / 2], [0, 1 / 2, 1 / 3, 1 / 3], [2 / 3, 1 / 2, 1 / 3, 1 / 3],
+      ...grid(2, 2, 1 / 3, 1 / 2, 1 / 3, 1 / 3), ...grid(6, 1, 0, 5 / 6, 1, 1 / 6)];
+    case 15: return [...grid(3, 2, 0, 0, 1, 2 / 3), [1 / 3, 2 / 3, 1 / 3, 1 / 3],
+      [0, 2 / 3, 1 / 6, 1 / 6], [1 / 6, 2 / 3, 1 / 6, 1 / 6], [2 / 3, 2 / 3, 1 / 6, 1 / 6], [5 / 6, 2 / 3, 1 / 6, 1 / 6],
+      [0, 5 / 6, 1 / 6, 1 / 6], [1 / 6, 5 / 6, 1 / 6, 1 / 6], [2 / 3, 5 / 6, 1 / 6, 1 / 6], [5 / 6, 5 / 6, 1 / 6, 1 / 6]];
+    case 16: return grid(4, 4);
+    default: return null;
+  }
+}
+// What can be drawn for a layout name and window count. The name decides the
+// drawing, so an unexpected name is drawn as unknown instead of guessed.
+function mvLayoutModel(name, count) {
+  const text = String(name ?? "");
+  if (/^Custom\b/.test(text)) return {kind: "custom"};
+  if (!Number.isInteger(count) || count < 1 || count > MV_MAX_WINDOWS) return {kind: "unknown"};
+  if (text === "Top to Bottom") return {kind: "preset", rects: mvGridRects(1, count), border: false, gap: false};
+  if (text === "Left to Right") return {kind: "preset", rects: mvGridRects(count, 1), border: false, gap: false};
+  const match = /^(100|90)%(?: with (Border|Gap|Border \+ Gap))?$/.exec(text);
+  if (!match) return {kind: "unknown"};
+  const scale = match[1] === "90" ? 0.9 : 1;
+  const inset = (1 - scale) / 2;
+  return {
+    kind: "preset",
+    rects: mvDefaultRects(count).map(([x, y, w, h]) => [inset + x * scale, inset + y * scale, w * scale, h * scale]),
+    border: /Border/.test(match[2] || ""),
+    gap: /Gap/.test(match[2] || ""),
+  };
+}
+function mvDesignModel(design) {
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  return {
+    kind: "local", border: false, gap: false,
+    rects: design.windows.map(win => [win.x / frameWidth, win.y / frameHeight, win.width / frameWidth, win.height / frameHeight]),
+  };
+}
+function mvRectsToWindows(rects, mode) {
+  const [frameWidth, frameHeight] = MV_MODES[mode];
+  // Round the edges, not the sizes, so windows that share an edge keep sharing it.
+  return rects.map(([x, y, w, h]) => {
+    const left = mvEven(x * frameWidth), top = mvEven(y * frameHeight);
+    const right = mvEven((x + w) * frameWidth), bottom = mvEven((y + h) * frameHeight);
+    return {x: left, y: top, width: right - left, height: bottom - top, borderX: 0, borderY: 0};
+  });
+}
+
+function mvSvg(tag, attributes = {}, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value));
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+// Decorative drawing; the button or group around it carries the text alternative.
+function mvThumbnail(model, slotNumber) {
+  const svg = mvSvg("svg", {viewBox: "0 0 160 90", class: "mv-thumb-svg", "aria-hidden": "true", focusable: "false"});
+  svg.append(mvSvg("rect", {x: 0, y: 0, width: 160, height: 90, fill: "#1f1f1f"}));
+  if (model.kind !== "preset" && model.kind !== "local") {
+    svg.append(mvSvg("rect", {x: 5, y: 5, width: 150, height: 80, fill: "none", stroke: "#8f8f8f", "stroke-width": 1.5, "stroke-dasharray": "6 5"}));
+    svg.append(mvSvg("text", {x: 80, y: 47, "text-anchor": "middle", "font-size": 30, fill: "#d4d4d4"}, model.kind === "custom" ? slotNumber : "?"));
+    svg.append(mvSvg("text", {x: 80, y: 68, "text-anchor": "middle", "font-size": 14, fill: "#ababab"}, model.kind === "custom" ? "Custom" : "Unknown"));
+    return svg;
+  }
+  const inset = model.gap ? 2 : 0;
+  const stroke = model.border ? 1.8 : 0.8;
+  model.rects.forEach(([x, y, w, h], index) => {
+    const width = Math.max(1, w * 160 - 2 * inset - stroke);
+    const height = Math.max(1, h * 90 - 2 * inset - stroke);
+    const left = x * 160 + inset + stroke / 2;
+    const top = y * 90 + inset + stroke / 2;
+    svg.append(mvSvg("rect", {x: left, y: top, width, height, fill: "#5e5e5e",
+      stroke: model.border ? "#f2f2f2" : "#262626", "stroke-width": stroke}));
+    const size = Math.min(height * 0.6, width * 0.55, 15);
+    if (size >= 5) {
+      svg.append(mvSvg("text", {x: left + width / 2, y: top + height / 2 + size * 0.35, "text-anchor": "middle",
+        "font-size": size.toFixed(1), fill: "#f0f0f0"}, index + 1));
+    }
+  });
+  return svg;
+}
+
+// --- Device writes -----------------------------------------------------------
+function mvNotify(serial, text, kind) {
+  mvUiFor(serial).notice = {text, kind, at: Date.now()};
+  byId("read-state").textContent = text;
+}
+// Same exchange as selectField: POST, take the returned device as the fresh
+// state, hold state.writing for the duration. The result is kept as a notice
+// because the next poll would otherwise overwrite the status bar text.
+async function mvRunWrites(device, steps, label, success, partialFailure = null) {
+  if (state.writing || state.snapshot?.source === "fixture") return false;
+  state.writing = true;
+  mvNotify(device.serial, `Writing ${label}…`, "busy");
+  render();
+  let completed = 0;
+  try {
+    for (const step of steps) {
+      const response = await apiFetch(step.url, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({serial: device.serial, ...step.payload}),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      const position = state.snapshot.devices.findIndex(item => item.serial === device.serial);
+      if (position >= 0) state.snapshot.devices[position] = result;
+      completed += 1;
+    }
+    state.writing = false;
+    mvNotify(device.serial, `${success} verified`, "ok");
+    render();
+    return true;
+  } catch (error) {
+    state.writing = false;
+    mvNotify(device.serial, completed && partialFailure ? partialFailure(error.message) : `Write failed: ${error.message}`, "error");
+    render();
+    // Show what the unit holds now rather than what was asked for.
+    await refresh();
+    return false;
+  } finally { state.writing = false; }
+}
+function mvWriteSelect(container, labelText, id, options, currentIndex, onPick) {
+  const label = element("label", "field-label", labelText);
+  label.htmlFor = id;
+  const select = element("select", "editable-select");
+  select.id = id;
+  for (const [index, option] of options.entries()) select.append(new Option(option, String(index)));
+  if (currentIndex < 0 || currentIndex >= options.length) { select.append(new Option("Unknown", "-1")); select.value = "-1"; }
+  else select.value = String(currentIndex);
+  select.disabled = state.snapshot?.source === "fixture" || state.writing || select.value === "-1";
+  select.onchange = () => {
+    const picked = Number(select.value);
+    if (picked >= 0 && picked !== currentIndex) onPick(picked);
+  };
+  container.append(label, select);
+  return select;
+}
+function mvSwapInputs(device, first, second) {
+  const sources = device.configuration?.window_sources;
+  const firstCode = sources?.[first - 1], secondCode = sources?.[second - 1];
+  if (!Number.isInteger(firstCode) || !Number.isInteger(secondCode)) return;
+  if (firstCode === secondCode) {
+    mvNotify(device.serial, `Windows ${first} and ${second} already show Input ${firstCode + 1}; nothing was written.`, "ok");
+    render();
+    return;
+  }
+  mvRunWrites(device, [
+    {url: "/api/mv/window-source", payload: {window: first, code: secondCode}},
+    {url: "/api/mv/window-source", payload: {window: second, code: firstCode}},
+  ], `swap of windows ${first} and ${second}`,
+  `Swap: window ${first} now Input ${secondCode + 1}, window ${second} now Input ${firstCode + 1},`,
+  message => `Swap incomplete: window ${first} was set to Input ${secondCode + 1} and verified, but setting window ${second} to Input ${firstCode + 1} failed: ${message}. Both windows may now show the same input; the picture shows the latest state read from the unit.`);
+}
+
+// --- Locally saved designs -----------------------------------------------------
+function mvOverlaps(windows) {
+  // Window 1 may sit behind the others, so only windows 2 and above are compared.
+  const overlaps = new Map();
+  for (let first = 1; first < windows.length; first += 1) {
+    for (let second = first + 1; second < windows.length; second += 1) {
+      const a = windows[first], b = windows[second];
+      if (a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height) {
+        if (!overlaps.has(first)) overlaps.set(first, []);
+        if (!overlaps.has(second)) overlaps.set(second, []);
+        overlaps.get(first).push(second);
+        overlaps.get(second).push(first);
+      }
+    }
+  }
+  return overlaps;
+}
+function mvOverlapPairs(overlaps) {
+  const pairs = [];
+  for (const [index, others] of overlaps) for (const other of others) if (other > index) pairs.push(`${index + 1} and ${other + 1}`);
+  return pairs;
+}
+// Returns a normalised copy of a design, or throws an Error that says what is wrong.
+function mvValidateDesign(value, where = "The design") {
+  const fail = message => { throw new Error(`${where} ${message}`); };
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail("is not a JSON object.");
+  if (value.format !== MV_DESIGN_FORMAT) fail(`does not have "format": "${MV_DESIGN_FORMAT}".`);
+  if (value.version !== MV_DESIGN_VERSION) fail(`has an unsupported version; this page reads version ${MV_DESIGN_VERSION} only.`);
+  if (typeof value.name !== "string" || !value.name.trim()) fail("has no name.");
+  const name = value.name.trim();
+  if (name.length > MV_NAME_MAX) fail(`has a name longer than ${MV_NAME_MAX} characters.`);
+  if (typeof value.mode !== "string" || !Object.hasOwn(MV_MODES, value.mode)) fail(`has an unknown mode; expected one of ${MV_MODE_NAMES.join(", ")}.`);
+  const [frameWidth, frameHeight] = MV_MODES[value.mode];
+  if (!Array.isArray(value.windows) || value.windows.length < 1 || value.windows.length > MV_MAX_WINDOWS) fail(`must have a "windows" list of 1 to ${MV_MAX_WINDOWS} entries.`);
+  const windows = value.windows.map((entry, index) => {
+    const label = `window ${index + 1}`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) fail(`has a ${label} that is not an object.`);
+    for (const key of ["x", "y", "width", "height"]) {
+      if (!Number.isInteger(entry[key]) || entry[key] < 0) fail(`has a ${label} whose ${key} is not a whole number of pixels, 0 or more.`);
+    }
+    if (entry.width < MV_MIN_SIZE || entry.height < MV_MIN_SIZE) fail(`has a ${label} smaller than ${MV_MIN_SIZE} pixels.`);
+    if (entry.x + entry.width > frameWidth || entry.y + entry.height > frameHeight) fail(`has a ${label} that extends outside the ${value.mode} frame.`);
+    const border = {};
+    for (const key of ["borderX", "borderY"]) {
+      const amount = entry[key] ?? 0;
+      if (!Number.isInteger(amount) || amount < 0 || amount > 255) fail(`has a ${label} whose ${key} is not a whole number from 0 to 255.`);
+      border[key] = amount;
+    }
+    return {x: entry.x, y: entry.y, width: entry.width, height: entry.height, ...border};
+  });
+  const slot = value.slot ?? null;
+  if (slot !== null && (!Number.isInteger(slot) || slot < MV_FIRST_CUSTOM_SLOT || slot > MV_LAST_CUSTOM_SLOT)) {
+    fail(`has a slot that is not a whole number from ${MV_FIRST_CUSTOM_SLOT} to ${MV_LAST_CUSTOM_SLOT}.`);
+  }
+  const pairs = mvOverlapPairs(mvOverlaps(windows));
+  if (pairs.length) fail(`has overlapping windows (${pairs.join("; ")}). Only window 1 may overlap other windows.`);
+  return {format: MV_DESIGN_FORMAT, version: MV_DESIGN_VERSION, name, mode: value.mode, windows, slot};
+}
+// Reads the saved designs once and caches them. Missing, corrupt or
+// unavailable storage gives an empty list and a message, never an exception.
+function mvStore() {
+  if (mvDesignCache) return mvDesignCache;
+  const store = {designs: [], problem: null};
+  let text = null;
+  try { text = window.localStorage.getItem(MV_DESIGN_STORAGE_KEY); }
+  catch { store.problem = "Browser storage is not available here, so designs cannot be saved in this browser. Export JSON still works."; }
+  if (text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (!parsed || parsed.format !== MV_DESIGN_COLLECTION_FORMAT || parsed.version !== MV_DESIGN_VERSION || !Array.isArray(parsed.designs)) {
+        throw new Error("unexpected structure");
+      }
+      let unreadable = 0;
+      for (const entry of parsed.designs) {
+        try { store.designs.push(mvValidateDesign(entry)); } catch { unreadable += 1; }
+      }
+      if (unreadable) store.problem = `${unreadable} saved ${unreadable === 1 ? "design" : "designs"} could not be read and ${unreadable === 1 ? "is" : "are"} not listed. Saving or deleting a design will remove ${unreadable === 1 ? "it" : "them"} from this browser.`;
+    } catch (error) {
+      store.designs = [];
+      store.problem = `The designs saved in this browser could not be read (${error.message}). The stored data is left untouched until you save a design, which replaces it.`;
+    }
+  }
+  mvDesignCache = store;
+  return store;
+}
+// Returns null on success, or the reason the designs could not be stored.
+function mvPersistDesigns(designs) {
+  try {
+    window.localStorage.setItem(MV_DESIGN_STORAGE_KEY, JSON.stringify({
+      format: MV_DESIGN_COLLECTION_FORMAT, version: MV_DESIGN_VERSION, designs}));
+  } catch (error) { return error?.message || "browser storage is not available"; }
+  mvDesignCache = {designs, problem: null};
+  return null;
+}
+function mvLocalDesignFor(slot, count) {
+  const matches = mvStore().designs.filter(design => design.slot === slot && design.windows.length === count);
+  return matches.length ? {design: matches[matches.length - 1], others: matches.length - 1} : null;
+}
+function mvDownloadJson(filename, value) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], {type: "application/json"}));
+  const link = element("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function mvUniqueName(name, taken) {
+  if (!taken.has(name)) return name;
+  for (let copy = 2; ; copy += 1) {
+    const suffix = ` (${copy})`;
+    const candidate = name.slice(0, MV_NAME_MAX - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+// Validates the whole file before storing anything. Returns a message for the
+// user; throws an Error with the reason when the file is rejected.
+function mvImportDesigns(text) {
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { throw new Error("The file is not valid JSON."); }
+  let incoming;
+  if (parsed && typeof parsed === "object" && parsed.format === MV_DESIGN_COLLECTION_FORMAT) {
+    if (parsed.version !== MV_DESIGN_VERSION) throw new Error(`The file has an unsupported version; this page reads version ${MV_DESIGN_VERSION} only.`);
+    if (!Array.isArray(parsed.designs) || !parsed.designs.length) throw new Error('The file has no "designs" list, or the list is empty.');
+    incoming = parsed.designs.map((entry, index) => mvValidateDesign(entry, `Design ${index + 1} in the file`));
+  } else incoming = [mvValidateDesign(parsed)];
+  const designs = [...mvStore().designs];
+  const taken = new Set(designs.map(design => design.name));
+  const renamed = [];
+  for (const design of incoming) {
+    const name = mvUniqueName(design.name, taken);
+    if (name !== design.name) renamed.push(`“${design.name}” as “${name}”`);
+    taken.add(name);
+    designs.push({...design, name});
+  }
+  const failure = mvPersistDesigns(designs);
+  if (failure) throw new Error(`The file is valid, but the designs could not be stored in this browser: ${failure}.`);
+  return `Imported ${incoming.length} ${incoming.length === 1 ? "design" : "designs"} into this browser${renamed.length ? `; a saved design already had the name, so imported ${renamed.join(", ")}` : ""}. Nothing was sent to the unit.`;
+}
+
+// --- Designer state ------------------------------------------------------------
+function mvNewDesign(mode, count) {
+  // template names the untouched starting arrangement, or is null once edited.
+  return {mode, name: "", slot: null, coarse: false, selected: 0, message: "", template: "default",
+    windows: mvRectsToWindows(mvDefaultRects(count), mode)};
+}
+function mvDesignFor(device) {
+  const ui = mvUiFor(device.serial);
+  if (!ui.design) {
+    const config = device.configuration || {};
+    ui.design = mvNewDesign("1920x1080", mvClamp(mvWindowCount(config) ?? 4, 1, mvMaxWindows(config)));
+  }
+  return ui.design;
+}
+function mvDesignRecord(design) {
+  return {
+    format: MV_DESIGN_FORMAT, version: MV_DESIGN_VERSION, name: design.name.trim(), mode: design.mode,
+    windows: design.windows.map(win => ({x: win.x, y: win.y, width: win.width, height: win.height,
+      borderX: win.borderX ?? 0, borderY: win.borderY ?? 0})),
+    slot: design.slot,
+  };
+}
+const MV_TEMPLATES = {
+  default: mvDefaultRects,
+  rows: count => mvGridRects(1, count),
+  columns: count => mvGridRects(count, 1),
+};
+function mvSetDesignCount(design, count) {
+  const previous = design.windows.length;
+  design.message = "";
+  if (design.template) {
+    // Still an untouched starting arrangement: redraw it for the new count.
+    design.windows = mvRectsToWindows(MV_TEMPLATES[design.template](count), design.mode);
+  } else if (count < previous) design.windows.length = count;
+  else if (count > previous) {
+    // An edited design keeps its windows. The added ones are placed as in the
+    // default arrangement for the new count; any overlap is flagged.
+    const defaults = mvRectsToWindows(mvDefaultRects(count), design.mode);
+    for (let index = previous; index < count; index += 1) design.windows.push(defaults[index]);
+    design.message = `Added ${count - previous === 1 ? `window ${count}` : `windows ${previous + 1} to ${count}`} where the default arrangement puts ${count - previous === 1 ? "it" : "them"}; your existing windows were kept. Move any that overlap.`;
+  }
+  design.selected = mvClamp(design.selected, 0, count - 1);
+}
+function mvSetDesignMode(design, mode) {
+  const [oldWidth, oldHeight] = MV_MODES[design.mode];
+  const [newWidth, newHeight] = MV_MODES[mode];
+  for (const win of design.windows) {
+    const left = mvClamp(mvEven(win.x * newWidth / oldWidth), 0, newWidth - MV_MIN_SIZE);
+    const top = mvClamp(mvEven(win.y * newHeight / oldHeight), 0, newHeight - MV_MIN_SIZE);
+    const right = mvClamp(mvEven((win.x + win.width) * newWidth / oldWidth), left + MV_MIN_SIZE, newWidth);
+    const bottom = mvClamp(mvEven((win.y + win.height) * newHeight / oldHeight), top + MV_MIN_SIZE, newHeight);
+    Object.assign(win, {x: left, y: top, width: right - left, height: bottom - top});
+  }
+  design.mode = mode;
+}
+function mvSetDesignField(design, index, key, value) {
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  const win = design.windows[index];
+  if (!win || !Number.isFinite(value)) return;
+  if (key === "x") win.x = mvClamp(mvEven(value), 0, frameWidth - win.width);
+  else if (key === "y") win.y = mvClamp(mvEven(value), 0, frameHeight - win.height);
+  else if (key === "width") win.width = mvClamp(mvEven(value), MV_MIN_SIZE, frameWidth - win.x);
+  else if (key === "height") win.height = mvClamp(mvEven(value), MV_MIN_SIZE, frameHeight - win.y);
+}
+// Moves or resizes the dragged window from its position at pointer-down by a
+// distance in frame pixels: snapped, then kept inside the frame.
+function mvApplyDrag(design, drag, dx, dy) {
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  const step = design.coarse ? MV_COARSE_SNAP : MV_FINE_SNAP;
+  const snap = value => Math.round(value / step) * step;
+  const start = drag.start;
+  const win = design.windows[drag.index];
+  if (!win) return;
+  if (drag.handle === "move") {
+    win.x = mvClamp(snap(start.x + dx), 0, frameWidth - start.width);
+    win.y = mvClamp(snap(start.y + dy), 0, frameHeight - start.height);
+    return;
+  }
+  let left = start.x, top = start.y, right = start.x + start.width, bottom = start.y + start.height;
+  if (drag.handle.includes("w")) left = mvClamp(snap(left + dx), 0, right - MV_MIN_SIZE);
+  if (drag.handle.includes("e")) right = mvClamp(snap(right + dx), left + MV_MIN_SIZE, frameWidth);
+  if (drag.handle.includes("n")) top = mvClamp(snap(top + dy), 0, bottom - MV_MIN_SIZE);
+  if (drag.handle.includes("s")) bottom = mvClamp(snap(bottom + dy), top + MV_MIN_SIZE, frameHeight);
+  Object.assign(win, {x: left, y: top, width: right - left, height: bottom - top});
+}
+function mvDesignKey(design, event) {
+  const directions = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]};
+  const direction = directions[event.key];
+  const win = design.windows[design.selected];
+  if (!direction || !win || event.altKey || event.ctrlKey || event.metaKey) return false;
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  const step = design.coarse ? MV_COARSE_SNAP : MV_FINE_SNAP;
+  if (event.shiftKey) {
+    win.width = mvClamp(win.width + direction[0] * step, MV_MIN_SIZE, frameWidth - win.x);
+    win.height = mvClamp(win.height + direction[1] * step, MV_MIN_SIZE, frameHeight - win.y);
+  } else {
+    win.x = mvClamp(win.x + direction[0] * step, 0, frameWidth - win.width);
+    win.y = mvClamp(win.y + direction[1] * step, 0, frameHeight - win.height);
+  }
+  return true;
+}
+
+// Window 1 may be partly hidden behind the others. Returns where its number
+// should sit so that it shows: the centre if that is free, otherwise a corner.
+function mvLabelSpot(design) {
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  const win = design.windows[0];
+  // Roughly the room the number needs, in frame pixels.
+  const halfWidth = frameWidth * 0.04, halfHeight = frameHeight * 0.07;
+  const left = win.x + halfWidth * 1.3, right = win.x + win.width - halfWidth * 1.3;
+  const top = win.y + halfHeight * 1.3, bottom = win.y + win.height - halfHeight * 1.3;
+  const spots = [["", win.x + win.width / 2, win.y + win.height / 2],
+    ["at-nw", left, top], ["at-ne", right, top], ["at-sw", left, bottom], ["at-se", right, bottom]];
+  for (const [spot, x, y] of spots) {
+    if (!design.windows.slice(1).some(other => x + halfWidth > other.x && x - halfWidth < other.x + other.width
+        && y + halfHeight > other.y && y - halfHeight < other.y + other.height)) return spot;
+  }
+  return "";
+}
+// Brings the designer's existing DOM in line with its state without
+// rebuilding it, so focus, pointer capture and the caret are kept.
+// The section is passed while it is being built, before it is in the page.
+function mvSyncDesigner(design, section = byId("mv-designer")) {
+  if (!section) return;
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  const overlaps = mvOverlaps(design.windows);
+  for (const node of section.querySelectorAll(".mv-dwin")) {
+    const index = Number(node.dataset.index);
+    const win = design.windows[index];
+    if (!win) continue;
+    node.style.left = `${win.x / frameWidth * 100}%`;
+    node.style.top = `${win.y / frameHeight * 100}%`;
+    node.style.width = `${win.width / frameWidth * 100}%`;
+    node.style.height = `${win.height / frameHeight * 100}%`;
+    const others = overlaps.get(index);
+    node.classList.toggle("selected", index === design.selected);
+    node.classList.toggle("overlap", Boolean(others));
+    if (index === 0) {
+      const spot = mvLabelSpot(design);
+      for (const name of ["at-nw", "at-ne", "at-sw", "at-se"]) node.classList.toggle(name, name === spot);
+    }
+    node.setAttribute("aria-pressed", String(index === design.selected));
+    node.setAttribute("aria-label", `Window ${index + 1}: X ${win.x}, Y ${win.y}, width ${win.width}, height ${win.height}${others ? `, overlaps window ${others.map(other => other + 1).join(" and ")}` : ""}`);
+    node.querySelector(".mv-dwin-flag").textContent = others ? "overlap" : "";
+  }
+  for (const row of section.querySelectorAll("tr[data-index]")) {
+    const index = Number(row.dataset.index);
+    const win = design.windows[index];
+    if (!win) continue;
+    const others = overlaps.get(index);
+    row.classList.toggle("selected", index === design.selected);
+    row.classList.toggle("overlap", Boolean(others));
+    row.querySelector(".mv-overlap-cell").textContent = others ? `Overlaps ${others.map(other => other + 1).join(", ")}` : "—";
+    for (const input of row.querySelectorAll("input")) {
+      if (input !== document.activeElement) input.value = String(win[input.dataset.field]);
+    }
+  }
+  const pairs = mvOverlapPairs(overlaps);
+  const named = Boolean(design.name.trim());
+  const problem = section.querySelector("#mv-design-problem");
+  if (problem) {
+    problem.classList.toggle("mv-problem", pairs.length > 0);
+    problem.textContent = pairs.length
+      ? `Overlap: windows ${pairs.join("; ")} overlap. Windows 2 and above must not overlap each other; only window 1 may sit behind the others. Save and Export are blocked until this is fixed.`
+      : named ? "No overlaps between windows 2 and above."
+        : "No overlaps between windows 2 and above. Enter a name to save or export this design.";
+  }
+  const blocked = pairs.length > 0 || !named;
+  for (const key of ["design-save", "design-export"]) {
+    const button = section.querySelector(`[data-mv-key="${key}"]`);
+    if (button) button.disabled = blocked;
+  }
+  const remove = section.querySelector('[data-mv-key="design-delete"]');
+  if (remove) remove.disabled = !mvStore().designs.some(saved => saved.name === design.name.trim());
+}
+
+function mvButton(label, key, onClick, disabled = false) {
+  const button = element("button", "editable-select mv-button", label);
+  button.type = "button";
+  button.dataset.mvKey = key;
+  button.disabled = disabled;
+  button.onclick = onClick;
+  return button;
+}
+function mvControl(container, labelText, control, id) {
+  const wrap = element("div", "mv-control");
+  const label = element("label", "mv-control-label", labelText);
+  label.htmlFor = id;
+  control.id = id;
+  control.dataset.mvKey = id;
+  wrap.append(label, control);
+  container.append(wrap);
+  return control;
+}
+
+function mvRenderDesigner(root, device) {
+  const ui = mvUiFor(device.serial);
+  const config = device.configuration || {};
+  const design = mvDesignFor(device);
+  const store = mvStore();
+  const layoutNames = Array.isArray(config.mv_layout_options) ? config.mv_layout_options : [];
+  const slotName = slot => typeof layoutNames[slot - 1] === "string" ? `${slot}: ${layoutNames[slot - 1]}` : `${slot}: Custom ${slot}`;
+  // Every designer action goes through here: it cancels a pending delete
+  // confirmation, runs, then rebuilds the page from the new state.
+  const act = (change, keepConfirm = false) => () => {
+    if (!keepConfirm) ui.confirmDelete = null;
+    change();
+    render();
+  };
+  const section = element("section", "mv-section mv-designer");
+  section.id = "mv-designer";
+  heading(section, "Layout designer");
+  section.append(element("p", "mv-text", "Draw a custom arrangement and keep it in this browser. Nothing in this section writes to the unit."));
+
+  const controls = element("div", "mv-design-controls");
+  const modeSelect = element("select", "editable-select");
+  for (const mode of MV_MODE_NAMES) modeSelect.append(new Option(mode, mode));
+  modeSelect.value = design.mode;
+  modeSelect.onchange = act(() => mvSetDesignMode(design, modeSelect.value));
+  mvControl(controls, "Mode", modeSelect, "mv-design-mode");
+  const countSelect = element("select", "editable-select");
+  const countLimit = Math.max(mvMaxWindows(config), design.windows.length);
+  for (let count = 1; count <= countLimit; count += 1) countSelect.append(new Option(mvWindowsLabel(count), String(count)));
+  countSelect.value = String(design.windows.length);
+  countSelect.onchange = act(() => mvSetDesignCount(design, Number(countSelect.value)));
+  mvControl(controls, "Windows", countSelect, "mv-design-count");
+  const slotSelect = element("select", "editable-select");
+  slotSelect.append(new Option("None", ""));
+  for (let slot = MV_FIRST_CUSTOM_SLOT; slot <= MV_LAST_CUSTOM_SLOT; slot += 1) slotSelect.append(new Option(slotName(slot), String(slot)));
+  slotSelect.value = design.slot === null ? "" : String(design.slot);
+  slotSelect.onchange = act(() => { design.slot = slotSelect.value === "" ? null : Number(slotSelect.value); });
+  mvControl(controls, "Intended custom slot (optional)", slotSelect, "mv-design-slot");
+  const nameInput = element("input", "editable-select");
+  nameInput.type = "text";
+  nameInput.maxLength = MV_NAME_MAX;
+  nameInput.autocomplete = "off";
+  nameInput.spellcheck = false;
+  nameInput.value = design.name;
+  nameInput.oninput = () => { design.name = nameInput.value; ui.confirmDelete = null; mvSyncDesigner(design); };
+  mvControl(controls, "Design name", nameInput, "mv-design-name");
+  section.append(controls);
+
+  const starts = element("div", "mv-button-row");
+  starts.append(element("span", "mv-row-label", "Start from"));
+  const startFrom = template => act(() => {
+    design.windows = mvRectsToWindows(MV_TEMPLATES[template](design.windows.length), design.mode);
+    Object.assign(design, {template, selected: 0, message: ""});
+  });
+  starts.append(
+    mvButton("Default arrangement", "design-start-default", startFrom("default")),
+    mvButton("Top to Bottom", "design-start-rows", startFrom("rows")),
+    mvButton("Left to Right", "design-start-columns", startFrom("columns")));
+  const snapLabel = element("label", "mv-check");
+  const snapToggle = element("input");
+  snapToggle.type = "checkbox";
+  snapToggle.checked = design.coarse;
+  snapToggle.dataset.mvKey = "design-snap";
+  snapToggle.onchange = () => { design.coarse = snapToggle.checked; };
+  snapLabel.append(snapToggle, element("span", "", `Snap to ${MV_COARSE_SNAP} pixels (otherwise ${MV_FINE_SNAP})`));
+  starts.append(snapLabel);
+  section.append(starts);
+
+  const [frameWidth, frameHeight] = MV_MODES[design.mode];
+  const workspace = element("div", "mv-workspace");
+  const canvasColumn = element("div", "mv-canvas-column");
+  const canvas = element("div", "mv-canvas");
+  canvas.id = "mv-canvas";
+  canvas.style.aspectRatio = frameWidth === 720 ? "4 / 3" : "16 / 9";
+  canvas.setAttribute("role", "group");
+  canvas.setAttribute("aria-label", `Design canvas, ${design.mode}, ${mvWindowsLabel(design.windows.length)}. The table beside it lists the same positions.`);
+  design.windows.forEach((win, index) => {
+    const node = element("div", "mv-dwin");
+    node.tabIndex = 0;
+    node.dataset.index = String(index);
+    node.dataset.mvKey = `dwin-${index}`;
+    node.setAttribute("role", "button");
+    node.setAttribute("aria-describedby", "mv-canvas-help");
+    node.append(element("span", "mv-dwin-number", index + 1), element("span", "mv-dwin-flag"));
+    for (const handle of MV_HANDLES) {
+      const grip = element("span", `mv-handle mv-handle-${handle}`);
+      grip.dataset.handle = handle;
+      grip.setAttribute("aria-hidden", "true");
+      node.append(grip);
+    }
+    canvas.append(node);
+  });
+  const select = index => { if (design.selected !== index) { design.selected = index; mvSyncDesigner(design); } };
+  canvas.addEventListener("focusin", event => {
+    const node = event.target.closest?.(".mv-dwin");
+    if (node) select(Number(node.dataset.index));
+  });
+  canvas.addEventListener("keydown", event => {
+    if (!event.target.classList?.contains("mv-dwin")) return;
+    if (mvDesignKey(design, event)) { event.preventDefault(); ui.confirmDelete = null; design.template = null; mvSyncDesigner(design); }
+  });
+  canvas.addEventListener("pointerdown", event => {
+    const node = event.target.closest?.(".mv-dwin");
+    if (!node || ui.drag || (event.pointerType === "mouse" && event.button !== 0)) return;
+    const index = Number(node.dataset.index);
+    const bounds = canvas.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    event.preventDefault();
+    select(index);
+    node.focus({preventScroll: true});
+    try { node.setPointerCapture(event.pointerId); } catch { /* the pointer is already gone */ }
+    ui.confirmDelete = null;
+    ui.drag = {
+      pointerId: event.pointerId, index, handle: event.target.dataset?.handle || "move",
+      clientX: event.clientX, clientY: event.clientY, start: {...design.windows[index]},
+      scaleX: frameWidth / bounds.width, scaleY: frameHeight / bounds.height,
+    };
+    canvas.classList.add("dragging");
+  });
+  canvas.addEventListener("pointermove", event => {
+    const drag = ui.drag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    mvApplyDrag(design, drag, (event.clientX - drag.clientX) * drag.scaleX, (event.clientY - drag.clientY) * drag.scaleY);
+    design.template = null;
+    mvSyncDesigner(design);
+  });
+  const endDrag = event => {
+    if (!ui.drag || event.pointerId !== ui.drag.pointerId) return;
+    ui.drag = null;
+    canvas.classList.remove("dragging");
+    // The page was not rebuilt during the drag; do it once the pointer is released.
+    mvPointer.renderPending = true;
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("lostpointercapture", endDrag);
+  canvasColumn.append(canvas);
+  const help = element("p", "mv-text", `Drag a window to move it and drag a handle to resize it. With a window focused, the arrow keys move it and Shift with an arrow key resizes it. Positions snap to even pixels and stay inside the ${design.mode} frame.${frameWidth === 720 ? " This mode is drawn 4:3; the pixel numbers are what count." : ""}`);
+  help.id = "mv-canvas-help";
+  canvasColumn.append(help);
+  workspace.append(canvasColumn);
+
+  const table = element("table", "mv-table");
+  table.append(element("caption", "sr-only", "Window positions in pixels"));
+  const head = element("tr");
+  for (const title of ["Window", "X", "Y", "Width", "Height", "Overlap"]) {
+    const cell = element("th", "", title);
+    cell.scope = "col";
+    head.append(cell);
+  }
+  const tableHead = element("thead");
+  tableHead.append(head);
+  const tableBody = element("tbody");
+  design.windows.forEach((win, index) => {
+    const row = element("tr");
+    row.dataset.index = String(index);
+    const rowHead = element("th", "", index + 1);
+    rowHead.scope = "row";
+    row.append(rowHead);
+    for (const [key, title, limit] of [["x", "X", frameWidth], ["y", "Y", frameHeight], ["width", "width", frameWidth], ["height", "height", frameHeight]]) {
+      const cell = element("td");
+      const input = element("input", "editable-select");
+      input.type = "number";
+      input.min = key === "width" || key === "height" ? String(MV_MIN_SIZE) : "0";
+      input.max = String(limit);
+      input.step = String(MV_FINE_SNAP);
+      input.dataset.field = key;
+      input.dataset.mvKey = `cell-${index}-${key}`;
+      input.setAttribute("aria-label", `Window ${index + 1} ${title}`);
+      cell.append(input);
+      row.append(cell);
+    }
+    row.append(element("td", "mv-overlap-cell"));
+    tableBody.append(row);
+  });
+  table.append(tableHead, tableBody);
+  table.addEventListener("focusin", event => {
+    const row = event.target.closest?.("tr[data-index]");
+    if (row) select(Number(row.dataset.index));
+  });
+  table.addEventListener("input", event => {
+    const row = event.target.closest?.("tr[data-index]");
+    if (!row || event.target.value === "") return;
+    ui.confirmDelete = null;
+    design.template = null;
+    mvSetDesignField(design, Number(row.dataset.index), event.target.dataset.field, Number(event.target.value));
+    mvSyncDesigner(design);
+  });
+  table.addEventListener("change", event => {
+    // Show the value that was actually applied (even, inside the frame).
+    const row = event.target.closest?.("tr[data-index]");
+    const win = row && design.windows[Number(row.dataset.index)];
+    if (win) event.target.value = String(win[event.target.dataset.field]);
+  });
+  const tableColumn = element("div", "mv-table-column");
+  tableColumn.append(table);
+  workspace.append(tableColumn);
+  section.append(workspace);
+
+  const problem = element("p", "mv-text mv-design-problem");
+  problem.id = "mv-design-problem";
+  section.append(problem);
+
+  const savedName = design.name.trim();
+  const actions = element("div", "mv-button-row");
+  actions.append(mvButton("Save", "design-save", act(() => {
+    if (mvOverlaps(design.windows).size || !design.name.trim()) return;
+    const record = mvDesignRecord(design);
+    const kept = store.designs.filter(saved => saved.name !== record.name);
+    const replaced = kept.length !== store.designs.length;
+    const failure = mvPersistDesigns([...kept, record]);
+    design.message = failure
+      ? `Could not save in this browser: ${failure}. Export JSON to keep this design.`
+      : `${replaced ? "Replaced" : "Saved"} “${record.name}” in this browser. It has not been sent to the unit.`;
+  })));
+  const deleteDesign = name => act(() => {
+    if (ui.confirmDelete !== name) {
+      ui.confirmDelete = name;
+      design.message = `Press Confirm delete to remove “${name}” from this browser. Any other action cancels.`;
+      return;
+    }
+    ui.confirmDelete = null;
+    const failure = mvPersistDesigns(mvStore().designs.filter(saved => saved.name !== name));
+    design.message = failure ? `Could not delete: ${failure}.` : `Deleted “${name}” from this browser.`;
+  }, true);
+  actions.append(mvButton(ui.confirmDelete === savedName && savedName ? "Confirm delete" : "Delete", "design-delete", deleteDesign(savedName)));
+  actions.append(mvButton("Export JSON", "design-export", act(() => {
+    if (mvOverlaps(design.windows).size || !design.name.trim()) return;
+    const record = mvDesignRecord(design);
+    mvDownloadJson(`mv-design-${record.name.replace(/[^A-Za-z0-9._-]+/g, "-") || "design"}.json`, record);
+    design.message = `Exported “${record.name}” as a JSON file.`;
+  })));
+  actions.append(mvButton("Export all saved", "design-export-all", act(() => {
+    mvDownloadJson("mv-designs.json", {format: MV_DESIGN_COLLECTION_FORMAT, version: MV_DESIGN_VERSION, designs: mvStore().designs});
+    design.message = `Exported ${store.designs.length} saved ${store.designs.length === 1 ? "design" : "designs"} as a JSON file.`;
+  }), store.designs.length === 0));
+  const fileInput = element("input");
+  fileInput.type = "file";
+  fileInput.id = "mv-design-import-file";
+  fileInput.accept = ".json,application/json";
+  fileInput.hidden = true;
+  fileInput.tabIndex = -1;
+  fileInput.onchange = async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    ui.confirmDelete = null;
+    try {
+      if (file.size > 1024 * 1024) throw new Error("The file is larger than 1 MB, which is too large for a layout design.");
+      design.message = mvImportDesigns(await file.text());
+    } catch (error) { design.message = `Import rejected: ${error.message}`; }
+    render();
+  };
+  actions.append(mvButton("Import JSON", "design-import", () => fileInput.click()), fileInput);
+  section.append(actions);
+
+  const sendRow = element("div", "mv-send-row");
+  const send = mvButton("Send to device", "design-send", null, true);
+  send.setAttribute("aria-describedby", "mv-send-help");
+  const sendHelp = element("p", "mv-text", "Not available yet: the command for sending window coordinates to the unit is not known, so this button stays disabled. Designs are saved in this browser and can be exported. In the meantime the numbers in the table can be typed into the Layouts tab of Decimator's USB Control Panel.");
+  sendHelp.id = "mv-send-help";
+  sendRow.append(send, sendHelp);
+  section.append(sendRow);
+
+  const message = element("p", "mv-text mv-design-message", design.message);
+  message.id = "mv-design-message";
+  section.append(message);
+
+  const saved = element("div", "mv-saved");
+  saved.append(element("h3", "mv-subheading", `Saved designs in this browser (${store.designs.length})`));
+  if (store.problem) saved.append(element("p", "mv-text mv-problem", store.problem));
+  if (!store.designs.length) saved.append(element("p", "mv-text", "None yet. Save a design, or import a JSON file."));
+  else {
+    const list = element("ul", "mv-saved-list");
+    store.designs.forEach((record, index) => {
+      const item = element("li", "mv-saved-item");
+      const info = element("div", "mv-saved-info");
+      info.append(element("strong", "", record.name),
+        element("span", "", `${record.mode}, ${mvWindowsLabel(record.windows.length)}${record.slot === null ? "" : `, intended for slot ${slotName(record.slot)}`}`));
+      const open = mvButton("Open", `saved-open-${index}`, act(() => {
+        Object.assign(design, {mode: record.mode, name: record.name, slot: record.slot, selected: 0, template: null,
+          windows: record.windows.map(win => ({...win})), message: `Opened “${record.name}”.`});
+      }));
+      open.setAttribute("aria-label", `Open ${record.name}`);
+      const download = mvButton("Export", `saved-export-${index}`, act(() => {
+        mvDownloadJson(`mv-design-${record.name.replace(/[^A-Za-z0-9._-]+/g, "-") || "design"}.json`, record);
+        design.message = `Exported “${record.name}” as a JSON file.`;
+      }));
+      download.setAttribute("aria-label", `Export ${record.name}`);
+      const confirming = ui.confirmDelete === record.name;
+      const remove = mvButton(confirming ? "Confirm delete" : "Delete", `saved-delete-${index}`, deleteDesign(record.name));
+      remove.setAttribute("aria-label", `${confirming ? "Confirm delete" : "Delete"} ${record.name}`);
+      item.append(info, open, download, remove);
+      list.append(item);
+    });
+    saved.append(list);
+  }
+  section.append(saved);
+  root.append(section);
+  mvSyncDesigner(design, section);
+}
+
+function mvStageTile(ui, windowNumber, sources) {
+  const code = sources ? sources[windowNumber - 1] : undefined;
+  const inputText = Number.isInteger(code) ? `Input ${code + 1}` : null;
+  const tile = element("button", "mv-tile");
+  tile.type = "button";
+  tile.dataset.window = String(windowNumber);
+  tile.dataset.mvKey = `stage-${windowNumber}`;
+  tile.setAttribute("aria-pressed", String(ui.selectedWindow === windowNumber));
+  tile.setAttribute("aria-label", `Window ${windowNumber}, ${inputText ?? "input not reported"}`);
+  tile.append(element("span", "mv-tile-number", windowNumber), element("span", "mv-tile-input", inputText ?? "Input —"));
+  tile.onclick = () => {
+    if (mvSuppressClick) return;
+    ui.selectedWindow = windowNumber;
+    render();
+  };
+  tile.onpointerdown = event => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (state.writing || state.snapshot?.source === "fixture" || !Number.isInteger(code)) return;
+    mvSwap = {serial: state.serial, from: windowNumber, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, target: null};
+  };
+  return tile;
+}
+
+function renderMultiview(panel, device) {
+  const config = device.configuration || {};
+  const ui = mvUiFor(device.serial);
+  const root = element("div", "mv-root");
+  const names = config.mv_layout_options;
+  const count = mvWindowCount(config);
+  const layoutCode = config.mv_layout_code;
+  // Older snapshots carry only the raw codes. Without the layout names there
+  // is nothing honest to draw, so those get the plain code selects.
+  if (!Array.isArray(names) || !names.length || !names.every(name => typeof name === "string")
+      || count === null || !Number.isInteger(layoutCode)) {
+    renderMultiviewCodes(root, device);
+    mvRenderDesigner(root, device);
+    panel.append(root);
+    return;
+  }
+  const fixture = state.snapshot?.source === "fixture";
+  const canWrite = !fixture && !state.writing;
+  const maxWindows = mvMaxWindows(config);
+  const sources = Array.isArray(config.window_sources) ? config.window_sources : null;
+
+  const grid = element("div", "form-grid");
+  heading(grid, "Multiview");
+  const countCodeMax = Number.isInteger(config.num_windows_code_max) ? config.num_windows_code_max : MV_MAX_WINDOWS - 1;
+  const countChoices = Math.max(count, Math.min(maxWindows, countCodeMax + 1));
+  mvWriteSelect(grid, "Number of Windows", "mv-num-windows",
+    Array.from({length: countChoices}, (_, index) => mvWindowsLabel(index + 1)), count - 1,
+    code => mvRunWrites(device, [{url: "/api/mv/num-windows", payload: {code}}],
+      `number of windows (${mvWindowsLabel(code + 1)})`, `Number of windows (${mvWindowsLabel(code + 1)})`));
+  root.append(grid);
+
+  const pickerSection = element("section", "mv-section");
+  heading(pickerSection, `Layout for ${mvWindowsLabel(count)}`);
+  const picker = element("div", "mv-picker");
+  picker.setAttribute("role", "group");
+  picker.setAttribute("aria-label", `Layout for ${mvWindowsLabel(count)}`);
+  const layoutCodeMax = Number.isInteger(config.mv_layout_code_max) ? config.mv_layout_code_max : names.length - 1;
+  let currentModel = {kind: "unknown"};
+  let currentLocal = null;
+  names.forEach((name, code) => {
+    const number = code + 1;
+    let model = mvLayoutModel(name, count);
+    const local = model.kind === "custom" ? mvLocalDesignFor(number, count) : null;
+    const drawn = local ? mvDesignModel(local.design) : model;
+    const current = code === layoutCode;
+    if (current) { currentModel = model; currentLocal = local; }
+    const button = element("button", "mv-thumb");
+    button.type = "button";
+    button.dataset.mvKey = `layout-${code}`;
+    button.disabled = !canWrite || code > layoutCodeMax;
+    button.setAttribute("aria-pressed", String(current));
+    button.setAttribute("aria-label", `Layout ${number}: ${name}${
+      local ? `, drawn from your local design ${local.design.name}, not confirmed on the unit`
+        : model.kind === "custom" ? ", arrangement stored in the unit, cannot be read"
+          : model.kind === "unknown" ? ", no drawing available" : ""}${current ? ", current layout" : ""}`);
+    const frame = element("span", "mv-thumb-frame");
+    frame.append(mvThumbnail(drawn, number));
+    if (local) frame.append(element("span", "mv-thumb-badge", "Local"));
+    // The current layout is marked by a tick in the label as well as by the
+    // highlight, without changing the height of the thumbnail.
+    const label = element("span", "mv-thumb-label");
+    if (current) label.append(element("span", "mv-thumb-current", "✓ "));
+    label.append(`${number}: ${name}`);
+    button.append(frame, label);
+    if (local) button.append(element("span", "mv-thumb-sub", `Local design “${local.design.name}”${local.others ? ` (+${local.others} more)` : ""}, not confirmed on the unit`));
+    button.onclick = () => {
+      if (current) return;
+      mvRunWrites(device, [{url: "/api/mv/layout", payload: {code}}], `layout ${number}: ${name}`, `Layout ${number}: ${name}`);
+    };
+    picker.append(button);
+  });
+  pickerSection.append(picker);
+  root.append(pickerSection);
+
+  const stageSection = element("section", "mv-section");
+  heading(stageSection, "Windows and inputs");
+  const layoutLabel = layoutCode < names.length ? `Layout ${layoutCode + 1}: ${names[layoutCode]}` : `Layout code ${layoutCode} (no name in this snapshot)`;
+  ui.selectedWindow = mvClamp(ui.selectedWindow, 1, count);
+  const stageRow = element("div", "mv-stage-row");
+  const stageColumn = element("div", "mv-stage-column");
+  const stage = element("div", "mv-stage");
+  stage.id = "mv-stage";
+  stage.setAttribute("role", "group");
+  const drawn = currentLocal ? mvDesignModel(currentLocal.design) : currentModel;
+  let caption;
+  if (drawn.kind === "preset" || drawn.kind === "local") {
+    stage.setAttribute("aria-label", `${layoutLabel}, ${mvWindowsLabel(count)}${currentLocal ? `, drawn from your local design ${currentLocal.design.name}` : ""}`);
+    stage.classList.toggle("mv-bordered", Boolean(drawn.border));
+    stage.classList.toggle("mv-gapped", Boolean(drawn.gap));
+    stage.classList.toggle("mv-stage-local", drawn.kind === "local");
+    drawn.rects.forEach(([x, y, w, h], index) => {
+      const tile = mvStageTile(ui, index + 1, sources);
+      tile.style.left = `${x * 100}%`;
+      tile.style.top = `${y * 100}%`;
+      tile.style.width = `${w * 100}%`;
+      tile.style.height = `${h * 100}%`;
+      stage.append(tile);
+    });
+    caption = currentLocal
+      ? `${layoutLabel}, drawn from your local design “${currentLocal.design.name}”. The unit's stored arrangement for this slot cannot be read, so the unit may show something different.`
+      : `${layoutLabel}, ${mvWindowsLabel(count)}. Schematic drawing, not a video monitor.`;
+  } else {
+    stage.classList.add("mv-stage-list");
+    stage.setAttribute("aria-label", `${layoutLabel}, ${mvWindowsLabel(count)}, listed without positions`);
+    stage.append(element("p", "mv-stage-message", drawn.kind === "custom"
+      ? `${layoutLabel}: the unit's stored arrangement for this slot cannot be read, so the windows are listed here without positions.`
+      : `${layoutLabel}: no drawing is available for this layout, so the windows are listed here without positions.`));
+    const list = element("div", "mv-tile-list");
+    for (let windowNumber = 1; windowNumber <= count; windowNumber += 1) list.append(mvStageTile(ui, windowNumber, sources));
+    stage.append(list);
+    caption = drawn.kind === "custom"
+      ? "The manual says a custom slot that was never edited matches a preset, but this software cannot tell whether a slot was edited."
+      : "";
+  }
+  stageColumn.append(stage);
+  if (caption) stageColumn.append(element("p", "mv-text", caption));
+  stageRow.append(stageColumn);
+
+  const assign = element("div", "mv-assign");
+  assign.append(element("h3", "mv-subheading", `Window ${ui.selectedWindow} selected`));
+  const selectedCode = sources ? sources[ui.selectedWindow - 1] : undefined;
+  if (Number.isInteger(selectedCode)) {
+    const sourceCodeMax = Number.isInteger(config.window_source_code_max) ? config.window_source_code_max : MV_MAX_WINDOWS - 1;
+    const inputChoices = Math.max(selectedCode + 1, Math.min(maxWindows, sourceCodeMax + 1));
+    const windowNumber = ui.selectedWindow;
+    const inputSelect = mvWriteSelect(assign, `Input for window ${windowNumber}`, "mv-window-source",
+      Array.from({length: inputChoices}, (_, index) => `Input ${index + 1}`), selectedCode,
+      code => mvRunWrites(device, [{url: "/api/mv/window-source", payload: {window: windowNumber, code}}],
+        `window ${windowNumber} input (Input ${code + 1})`, `Window ${windowNumber} input (Input ${code + 1})`));
+    inputSelect.dataset.mvFocusFallback = `stage-${windowNumber}`;
+    assign.append(element("p", "mv-text", "Select a window in the picture, then choose its input here. Dragging one window onto another swaps their two inputs."));
+  } else {
+    assign.append(element("p", "mv-text", sources
+      ? `The unit did not report an input for window ${ui.selectedWindow}.`
+      : "This status snapshot does not include the window inputs, so they cannot be shown or changed here."));
+  }
+  const swapHint = element("p", "mv-text mv-swap-hint");
+  swapHint.id = "mv-swap-hint";
+  assign.append(swapHint);
+  if (fixture) assign.append(element("p", "mv-text", "Fixture preview: writes to the unit are disabled."));
+  // The result of the last write. It sits at the end of this column so that
+  // showing or hiding it never moves the picture or the picker.
+  const notice = ui.notice;
+  if (notice && (notice.kind === "error" || Date.now() - notice.at < MV_NOTICE_MS)) {
+    const line = element("div", `mv-notice mv-notice-${notice.kind}`);
+    line.append(element("span", "", notice.text));
+    if (notice.kind === "error") line.append(mvButton("Dismiss", "notice-dismiss", () => { ui.notice = null; render(); }));
+    assign.append(line);
+  }
+  stageRow.append(assign);
+  stageSection.append(stageRow);
+  stageSection.append(element("p", "mv-text mv-disclaimer", "Window counts, layout names and input names follow the menu order in Decimator's public manuals and have not been confirmed on a unit; the drawings are schematic. Every write is verified by a fresh register read."));
+  root.append(stageSection);
+
+  mvRenderDesigner(root, device);
+  panel.append(root);
+}
+
+// render() is deferred while a pointer or the Space key is held down inside
+// the Multiview page; it runs once they are released.
+function mvRenderBlocked() {
+  if (!mvPointer.ids.size && !mvPointer.keyHeld) return false;
+  // A press whose release never arrived must not freeze the page: outside a
+  // drag, stop waiting once the pointer has been silent for a few seconds.
+  const dragging = mvSwap || [...mvUi.values()].some(ui => ui.drag);
+  if (!dragging && !mvPointer.keyHeld && Date.now() - mvPointer.lastEvent > 3000) { mvPointer.ids.clear(); return false; }
+  mvPointer.renderPending = true;
+  return true;
+}
+function mvRelease(pointerId = null) {
+  if (pointerId === null) { mvPointer.ids.clear(); mvPointer.keyHeld = false; }
+  else mvPointer.ids.delete(pointerId);
+  if (mvPointer.ids.size || mvPointer.keyHeld || !mvPointer.renderPending) return;
+  mvPointer.renderPending = false;
+  render();
+}
+// The panel is rebuilt on every render, which would drop keyboard focus four
+// times a second. Remember which Multiview control had it and give it back.
+function mvFocusBeforeRender() {
+  const active = document.activeElement;
+  if (active && byId("panel").contains(active)) return {key: active.dataset.mvKey || null, fallback: active.dataset.mvFocusFallback || null};
+  return !active || active === document.body ? mvLostFocus : null;
+}
+function mvAfterRender(focus) {
+  const device = currentDevice();
+  mvLostFocus = null;
+  if (!isMultiviewer(device) || state.tab !== "Multiview") return;
+  let restored = !focus?.key && !focus?.fallback;
+  for (const key of [focus?.key, focus?.fallback]) {
+    if (!key || restored) continue;
+    const target = [...byId("panel").querySelectorAll("[data-mv-key]")].find(node => node.dataset.mvKey === key);
+    if (target && !target.disabled) { target.focus({preventScroll: true}); restored = true; }
+  }
+  if (!restored) mvLostFocus = focus;
+  const notice = mvUi.get(device.serial)?.notice;
+  if (notice && Date.now() - notice.at < MV_NOTICE_MS) byId("read-state").textContent = notice.text;
+}
+function mvClearSwapMarks() {
+  for (const node of document.querySelectorAll(".mv-tile.mv-drag-source, .mv-tile.mv-drop-target")) node.classList.remove("mv-drag-source", "mv-drop-target");
+  const hint = byId("mv-swap-hint");
+  if (hint) hint.textContent = "";
+}
 
 function renderStatus(panel, device) {
+  if (isMultiviewer(device)) { renderMultiviewerStatus(panel, device); return; }
   const grid = element("div", "form-grid");
   field(grid, "Custom Name", device.custom_name || "");
   field(grid, "Firmware Version", device.firmware);
@@ -320,6 +1457,8 @@ function renderStatus(panel, device) {
 }
 
 function renderControl(panel, device) {
+  // The branches below are converter controls; a multiviewer has none of them.
+  if (isMultiviewer(device)) { renderMultiview(panel, device); return; }
   const grid = element("div", "form-grid");
   const config = device.configuration || {};
   if (device.model === "MD-HX") {
@@ -409,7 +1548,7 @@ function renderSetup(panel, device) {
   field(grid, "Model", device.model);
   field(grid, "Serial", device.serial);
   field(grid, "Firmware Version", device.firmware);
-  if (device.model === "MD-HX") {
+  if (!isMultiviewer(device) && device.model === "MD-HX") {
     selectField(grid, "Auto Save Settings Enable", "hx-auto-save", ["Off", "On"],
       Number(Boolean(device.configuration?.auto_save)), device,
       "/api/hx/auto-save", "enabled", "MD-HX Auto Save setting");
@@ -439,10 +1578,12 @@ function renderSetup(panel, device) {
       if (editor) editor.value = json;
     }
   }
+  const multiviewer = isMultiviewer(device);
   profileArea.placeholder = JSON.stringify({
     format: "decimator-net-profile", version: 1, model: device.model, name: "My setup",
-    steps: [{ control: device.model === "MD-LX" ? "/api/lx/output-mode" : "/api/hx/hdmi-output-source",
-      payload: device.model === "MD-LX" ? { mode: 3 } : { source: 2 } }],
+    steps: [multiviewer ? { control: "/api/mv/layout", payload: { code: 0 } }
+      : { control: device.model === "MD-LX" ? "/api/lx/output-mode" : "/api/hx/hdmi-output-source",
+        payload: device.model === "MD-LX" ? { mode: 3 } : { source: 2 } }],
   }, null, 2);
   grid.append(profileArea);
   let builtInProfileButton = null;
@@ -456,7 +1597,9 @@ function renderSetup(panel, device) {
       note: "This profile records the MD-LX output mode read after UCP Load Defaults on 2026-11-18. Output mode is the only mapped MD-LX setting in this profile. Loading only fills the editor. Review the JSON and click Apply profile to write settings.",
     },
   };
-  const builtInProfile = builtInProfiles[device.model];
+  // There is no built-in defaults profile for multiviewers, whatever model
+  // string the device reports.
+  const builtInProfile = multiviewer ? null : builtInProfiles[device.model];
   if (builtInProfile) {
     const builtInLabel = element("label", "field-label", `Built-in ${device.model} Profile`);
     grid.append(builtInLabel);
@@ -925,6 +2068,8 @@ function renderOffline(panel, device) {
 }
 
 function render() {
+  if (mvRenderBlocked()) return;
+  const mvFocus = mvFocusBeforeRender();
   const devices = state.snapshot?.devices || [];
   byId("device-count").textContent = String(devices.length);
   if (!devices.some(d => d.serial === state.serial)) state.serial = devices[0]?.serial || null;
@@ -936,7 +2081,7 @@ function render() {
   const device = currentDevice();
   const tabs = byId("tabs");
   tabs.replaceChildren();
-  const names = device?.model === "MD-HX" ? HX_TABS : LX_TABS;
+  const names = isMultiviewer(device) ? MV_TABS : device?.model === "MD-HX" ? HX_TABS : LX_TABS;
   if (!names.includes(state.tab)) state.tab = "Status";
   for (const name of names) {
     const button = element("button", "", name);
@@ -951,6 +2096,7 @@ function render() {
   else if (!device.online) renderOffline(panel, device);
   else if (state.tab === "Status") renderStatus(panel, device);
   else if (state.tab === "Control") renderControl(panel, device);
+  else if (state.tab === "Multiview") renderMultiview(panel, device);
   else if (state.tab === "Scaling/TPG") renderScaling(panel, device);
   else if (state.tab === "Aspect") renderAspect(panel, device);
   else if (state.tab === "Audio") renderAudio(panel, device);
@@ -962,6 +2108,7 @@ function render() {
   const online = devices.filter(item => item.online).length;
   byId("read-state").textContent = state.snapshot?.discovery_error ? `USB discovery error: ${state.snapshot.discovery_error}` : state.snapshot?.source === "fixture" ? "Fixture preview" : !devices.length ? "No Decimator devices detected" : online < devices.length ? `${online} of ${devices.length} devices online` : "Read";
   byId("sample-time").textContent = state.snapshot?.sampled_at ? `Sampled ${new Date(state.snapshot.sampled_at).toLocaleTimeString()}` : "";
+  mvAfterRender(mvFocus);
 }
 
 async function refresh() {
@@ -1013,6 +2160,61 @@ document.addEventListener("keydown", event => {
   } else if (event.target?.matches("select.editable-select") && ["ArrowDown", "ArrowUp", " ", "Enter"].includes(event.key)) {
     state.openSelectMenu = event.target;
   }
+});
+// Multiview page: hold back re-rendering between press and release, and run
+// the drag-to-swap gesture on the stage.
+document.addEventListener("pointerdown", event => {
+  if (event.target?.closest?.(".mv-root") && !event.target.matches(EDITABLE_SELECTOR) && !event.target.closest("button:disabled")) {
+    mvPointer.ids.add(event.pointerId);
+    mvPointer.lastEvent = Date.now();
+  }
+}, true);
+document.addEventListener("pointermove", event => {
+  if (mvPointer.ids.has(event.pointerId)) mvPointer.lastEvent = Date.now();
+  // A mouse that moves with no button held has been released somewhere the
+  // page did not see; do not stay blocked.
+  if (mvPointer.ids.size && event.pointerType === "mouse" && event.buttons === 0) { mvSwap = null; mvClearSwapMarks(); setTimeout(mvRelease, 0); return; }
+  if (!mvSwap || event.pointerId !== mvSwap.pointerId) return;
+  if (!mvSwap.active && Math.hypot(event.clientX - mvSwap.x, event.clientY - mvSwap.y) < 8) return;
+  mvSwap.active = true;
+  const over = document.elementFromPoint(event.clientX, event.clientY)?.closest?.(".mv-tile");
+  const target = over ? Number(over.dataset.window) : null;
+  mvSwap.target = target && target !== mvSwap.from ? target : null;
+  mvClearSwapMarks();
+  document.querySelector(`.mv-tile[data-window="${mvSwap.from}"]`)?.classList.add("mv-drag-source");
+  if (mvSwap.target) over.classList.add("mv-drop-target");
+  const hint = byId("mv-swap-hint");
+  if (hint) hint.textContent = mvSwap.target
+    ? `Release to swap the inputs of window ${mvSwap.from} and window ${mvSwap.target}.`
+    : `Dragging window ${mvSwap.from}: drop it on another window to swap their inputs.`;
+}, true);
+for (const type of ["pointerup", "pointercancel"]) {
+  window.addEventListener(type, event => {
+    const swap = mvSwap && event.pointerId === mvSwap.pointerId ? mvSwap : null;
+    if (swap) {
+      mvSwap = null;
+      mvClearSwapMarks();
+      if (swap.active) {
+        // The release that ends a drag must not also count as a click.
+        mvSuppressClick = true;
+        setTimeout(() => { mvSuppressClick = false; }, 0);
+        const device = currentDevice();
+        if (type === "pointerup" && swap.target && device?.serial === swap.serial) mvSwapInputs(device, swap.from, swap.target);
+      }
+    }
+    // Release after the click that follows pointerup has been delivered.
+    if (mvPointer.ids.has(event.pointerId)) setTimeout(() => mvRelease(event.pointerId), 0);
+  }, true);
+}
+window.addEventListener("blur", () => { mvSwap = null; mvClearSwapMarks(); mvRelease(); });
+document.addEventListener("keydown", event => {
+  if (event.key === " " && event.target?.matches?.(".mv-root button")) mvPointer.keyHeld = true;
+}, true);
+document.addEventListener("keyup", event => {
+  if (event.key === " " && mvPointer.keyHeld) setTimeout(() => { mvPointer.keyHeld = false; mvRelease(-1); }, 0);
+}, true);
+window.addEventListener("storage", event => {
+  if (event.key === null || event.key === MV_DESIGN_STORAGE_KEY) mvDesignCache = null;
 });
 refresh();
 setInterval(refresh, STATUS_REFRESH_INTERVAL_MS);

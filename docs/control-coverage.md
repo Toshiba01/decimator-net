@@ -4,6 +4,9 @@ This matrix tracks the web panel and Companion module against the public
 hardware documentation and the controls currently implemented in `decimctl`.
 It does not use UCP application internals as an evidence source.
 
+Apart from the [multiviewer section](#multiviewers-added-2026-12-01-not-hardware-verified)
+below, everything in this document concerns the MD-HX V2 and MD-LX.
+
 Controls whose write format is not documented publicly remain unmapped. UMD
 text is mapped from a front-panel observation and the public `decimctl` read
 path; no UCP binary internals are used for this mapping.
@@ -47,6 +50,33 @@ menu list and Control submenu do not include Genlock, and the public
 `CPA_HX_V2_Registers` layout in `decimctl` has no Genlock field. Its
 similarly named enum belongs to the separate KPA register layout.
 
+## Multiviewers (added 2026-12-01, not hardware-verified)
+
+As of 2026-12-01, multiviewer support has been checked only with automated
+fake-device tests. It has not been run against a physical multiviewer from
+this codebase, and no hardware model has been confirmed. Nothing in this
+section is a hardware observation. Details and the hardware checklist are in
+[multiviewer support](multiview.md).
+
+| Item | Current implementation | Remaining work |
+| --- | --- | --- |
+| Recognition | A device is a multiviewer when `decimctl` maps its serial-number prefix to its VFA device family (`VFA_Registers`, described there as "VFA devices (DMON-QUAD, etc.)"). The model shown is the USB description string; model names are not hardcoded. The status snapshot gives each device a `family` field: `converter` for MD-HX and MD-LX, `multiviewer` for these devices. | Confirm on a real unit that it is listed with the right model and family. |
+| `NumWindows` | Register `0x35`, mask `0x0f` as documented in `decimctl`, codes 0–15. `POST /api/mv/num-windows` validates the range, confirms the opened USB device matches the selected serial, preserves the bits outside the mask, re-reads the device, and fails if the value was not retained. The panel labels code N as N + 1 windows, following the public manuals' 1-to-N range; that offset is an inference. | Hardware write/readback and visible check. Confirm the code-to-count offset per model. |
+| `MVLayout` | Register `0x36`, mask `0x1f` as documented in `decimctl`, codes 0–31. `POST /api/mv/layout` applies the same checks. The panel shows a drawing and the manual's name for each of the 32 menu layouts, assuming code N is menu layout N + 1; the drawings are schematic. | Hardware write/readback and visible check. Confirm the code-to-layout offset and compare the drawings with real output per model. |
+| Window sources | `VS1`–`VS16`, four bits each, two windows per byte from register `0x38`, as documented in `decimctl`. `POST /api/mv/window-source` takes a 1-based window and a code 0–15, limits the window to the variant's window count, applies the same checks, and keeps the neighbouring window's bits. The panel labels code N as Input N + 1, following the manuals' Routing menu; that offset is an inference. | Hardware write/readback and visible check. Confirm the code-to-input offset. |
+| Custom layouts | The public manuals describe layouts 9–30 as custom, with X, Y, width, height and border per window stored in the unit. The web panel has a drag-and-resize designer that saves designs in the browser only. Sending a design to the unit is not implemented: the layout memory is outside the register space `decimctl` reads and writes, and no public source consulted so far describes the command. | Establish a write method from a public source or hardware observation before enabling Send to device. |
+| Window count context | `decimctl` records a per-variant window count (for example 4 for the DMON-QUAD variant); the service reports it as `max_windows` and uses it to limit which window a source can be set for. | Compare with the tested model. |
+| Web panel and profiles | A multiviewer has Status, Multiview, and Setup tabs. Profiles can be exported and applied with the window count, layout and window sources. There is no built-in defaults profile. | Check export and apply on hardware. |
+| Input status | Not mapped and not shown. | Map multiviewer input status from a public source or observation. |
+| Other VFA settings | Not exposed: multiview format and reference, audio source, UMD text and tally, borders, and the rest of the layout. | Decide which settings to expose. |
+| Companion | The Companion module, a separate repository, has not been updated and has no multiview actions. | Add multiview actions to the module. |
+
+The `NumWindows` and `MVLayout` registers and the write path match a small
+earlier standalone tool by the repository owner, "Decimator Connect", which
+set those two registers
+over the same FTDI protocol but wrote the whole byte without checking the
+model or reading the value back.
+
 ## Companion action route audit
 
 A source-level comparison on 2026-11-18 matched every one of the service's
@@ -55,6 +85,12 @@ module. There were no service controls without a Companion route and no
 Companion control paths absent from the service allowlist. This confirms
 route coverage only; the menu matrix above records the separate live
 write/readback and visual checks.
+
+Note, 2026-12-01: this audit predates the three multiviewer routes,
+`/api/mv/num-windows`, `/api/mv/layout` and `/api/mv/window-source`. They are
+not part of the count of
+54, and the Companion module has no request path for them. The audit has not
+been repeated.
 
 ## UMD character observation
 
@@ -280,6 +316,11 @@ still needs a real input-format transition to measure.
 All 54 individual device control routes are referenced in both the web and
 Companion source, with no missing or extra paths. This comparison checks route
 coverage. Live action checks are recorded below. `/api/status` is read-only.
+
+Note, 2026-12-01: the count of 54 was made before the three multiviewer
+routes existed. `/api/mv/num-windows`, `/api/mv/layout` and
+`/api/mv/window-source` are in the service only; the Companion module has not
+been updated, so parity no longer holds for those routes. See the [multiviewer section](#multiviewers-added-2026-12-01-not-hardware-verified).
 
 At 9:28 PM CST on 2026-11-17, the Companion Connections page showed both
 configured `decimator-net` connections enabled on version 0.1.48. The HX and

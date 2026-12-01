@@ -33,8 +33,9 @@ def export_profile(device):
     model = device.get("model")
     configuration = device.get("configuration") or {}
     serial = device.get("serial")
-    if model not in {"MD-HX", "MD-LX"}:
-        raise ValueError("only MD-HX and MD-LX profiles are supported")
+    multiviewer = device.get("family") == "multiviewer"
+    if model not in {"MD-HX", "MD-LX"} and not (multiviewer and isinstance(model, str) and model):
+        raise ValueError("only MD-HX, MD-LX and multiviewer profiles are supported")
 
     profile = {
         "format": "decimator-net-profile",
@@ -49,6 +50,19 @@ def export_profile(device):
 
     def add(path, payload):
         _step(steps, path, payload)
+
+    if multiviewer:
+        for path, key in (("/api/mv/num-windows", "num_windows_code"), ("/api/mv/layout", "mv_layout_code")):
+            code = configuration.get(key)
+            if type(code) is not int:
+                raise ValueError(f"cannot export unmapped multiviewer {key} value: {code!r}")
+            add(path, {"code": code})
+        sources = configuration.get("window_sources")
+        if not isinstance(sources, list) or any(type(code) is not int for code in sources):
+            raise ValueError(f"cannot export unmapped multiviewer window_sources value: {sources!r}")
+        for window, code in enumerate(sources, start=1):
+            add("/api/mv/window-source", {"window": window, "code": code})
+        return profile
 
     if model == "MD-LX":
         add("/api/lx/output-mode", {"mode": _code(LX_OUTPUT_MODES, configuration.get("output_mode"), "MD-LX output mode")})

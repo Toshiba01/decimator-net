@@ -2,7 +2,71 @@
 
 import decimctl
 
-from .cli import decoded, read_device
+from .cli import (MV_LAYOUT_MASK, MV_NUM_WINDOWS_MASK, MV_WINDOW_SOURCE_MASK,
+                  decoded, multiview_device_type, mv_window_count, read_device)
+
+
+def _write_mv_register(serial, write):
+    """Open the selected multiviewer, apply one register write, and return a fresh read."""
+    if type(serial) is not str or multiview_device_type(serial) is None:
+        raise ValueError("selected serial is not a Decimator multiviewer")
+    discovered = {decoded(s): decoded(m) for _, m, s in decimctl.list_devices()}
+    if serial not in discovered:
+        raise ValueError("selected serial is not a connected Decimator multiviewer")
+    with decimctl.Device(serial=serial) as device:
+        if decoded(device.serial) != serial or decoded(device.desc) != discovered[serial]:
+            raise RuntimeError("opened USB device does not match selected multiviewer")
+        registers = device.VFA
+        if bytes(registers.magic) != b"GW":
+            raise RuntimeError("unexpected register signature")
+        write(registers)
+    return read_device(serial, discovered[serial])
+
+
+def _set_mv_code(serial, code, register, mask, label, readback_key):
+    """Write one masked multiviewer register field and verify a fresh readback."""
+    if type(code) is not int or not 0 <= code <= mask:
+        raise ValueError(f"multiviewer {label} code must be between 0 and {mask}")
+
+    def write(registers):
+        # Assigning a register field writes that byte; keep the bits outside the mask.
+        setattr(registers, register, (int(getattr(registers, register)) & ~mask & 0xFF) | code)
+
+    result = _write_mv_register(serial, write)
+    if result["configuration"][readback_key] != code:
+        raise RuntimeError(f"multiviewer did not retain the requested {label} code")
+    return result
+
+
+def set_mv_window_source(serial, window, code):
+    """Set the source code of one multiviewer window (VS1..VS16 from register 0x38)."""
+    if type(serial) is not str or multiview_device_type(serial) is None:
+        raise ValueError("selected serial is not a Decimator multiviewer")
+    # The number of windows a variant has comes from decimctl's device types.
+    windows = mv_window_count(multiview_device_type(serial))
+    if type(window) is not int or not 1 <= window <= windows:
+        raise ValueError(f"multiviewer window must be between 1 and {windows}")
+    if type(code) is not int or not 0 <= code <= MV_WINDOW_SOURCE_MASK:
+        raise ValueError(f"multiviewer window source code must be between 0 and {MV_WINDOW_SOURCE_MASK}")
+
+    def write(registers):
+        # Two windows share each byte; the field assignment keeps the other window's bits.
+        setattr(registers, f"VS{window}", code)
+
+    result = _write_mv_register(serial, write)
+    if result["configuration"]["window_sources"][window - 1] != code:
+        raise RuntimeError("multiviewer did not retain the requested window source code")
+    return result
+
+
+def set_mv_num_windows(serial, code):
+    """Set the multiviewer NumWindows code (register 0x35, low four bits)."""
+    return _set_mv_code(serial, code, "NumWindows", MV_NUM_WINDOWS_MASK, "window count", "num_windows_code")
+
+
+def set_mv_layout(serial, code):
+    """Set the multiviewer MVLayout code (register 0x36, low five bits)."""
+    return _set_mv_code(serial, code, "MVLayout", MV_LAYOUT_MASK, "layout", "mv_layout_code")
 
 
 LX_OUTPUT_MODES = (

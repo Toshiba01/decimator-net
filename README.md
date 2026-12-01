@@ -7,16 +7,21 @@ MD-LX converters.** It connects to the converters over USB, shows their status
 in a browser, and lets you change supported settings. It is not made by or
 affiliated with Decimator Design.
 
+It also recognises Decimator multiviewers and has experimental controls for
+them. As of 2026-12-01 these have been checked only with automated tests, not
+on a physical multiviewer. See [multiviewer support](docs/multiview.md).
+
 ## How it works
 
 ```text
-MD-HX / MD-LX ──USB──> decimator-net ──HTTP──> Web panel
-                                      └──────> Companion module
+MD-HX / MD-LX ───────────USB──> decimator-net ──HTTP──> Web panel
+Multiviewer (experimental) ─┘                  └──────> Companion module
 ```
 
-Run one decimator-net service on the computer connected to the converters.
+Run one decimator-net service on the computer connected to the devices.
 The service is the only part that talks to them over USB; the web panel and
-Companion module use its HTTP API.
+Companion module use its HTTP API. The Companion module does not have
+multiviewer actions.
 
 ## Supported features
 
@@ -25,6 +30,12 @@ Companion module use its HTTP API.
   graticules, and text overlay settings.
 - Set the MD-LX output mode.
 - Save and apply JSON profiles for supported settings.
+- Experimental, not yet verified on hardware: list multiviewers, set their
+  window count and layout from a visual picker, and assign inputs to windows.
+  Names follow the public manuals' menu order and are not confirmed on a unit.
+  A drag-and-resize layout designer saves designs in the browser; sending a
+  custom layout to the unit is not supported. Multiviewer input status is not
+  shown. See [multiviewer support](docs/multiview.md).
 
 Firmware updates and the MD-HX Load Defaults command are not supported. Some
 controls still need hardware validation. See [control coverage](docs/control-coverage.md)
@@ -80,6 +91,7 @@ Companion connection.
 ## Project documents
 
 - [Control coverage and known gaps](docs/control-coverage.md)
+- [Multiviewer support (experimental)](docs/multiview.md)
 - [JSON profile format](docs/config-profile-format.md)
 - [Unofficial Companion module](https://github.com/jquyatt/companion-module-decimator-net)
 

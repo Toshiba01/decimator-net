@@ -1,4 +1,4 @@
-"""Collect timestamped status from MD-HX and MD-LX USB devices."""
+"""Collect timestamped status from MD-HX, MD-LX, and multiviewer USB devices."""
 
 import argparse
 from datetime import datetime, timezone
@@ -214,6 +214,83 @@ def lx_configuration(registers, snapshot=None):
     return {"output_mode": (snapshot or {}).get("output_mode", getattr(registers, "OutputMode", None))}
 
 
+# decimctl's VFA register layout documents NumWindows at 0x35 as "& 0xf" and
+# MVLayout at 0x36 as "& 0x1f". The values are exposed as raw codes because
+# neither decimctl nor a public manual names them.
+MV_NUM_WINDOWS_MASK = 0x0F
+MV_LAYOUT_MASK = 0x1F
+# VS1..VS16 are four-bit window source fields packed two per byte from 0x38.
+MV_WINDOW_SOURCE_MASK = 0x0F
+MV_WINDOW_FIELDS = 16
+
+# Layout names in the order of the public hardware manuals' MV Layout menu
+# (1-8 presets, 9-30 Custom, 31 Top to Bottom, 32 Left to Right). Pairing
+# code N with menu entry N + 1 is an inference that has not been confirmed
+# on a unit.
+MV_LAYOUT_NAMES = (
+    "100%", "100% with Border", "90%", "90% with Border",
+    "100% with Gap", "100% with Border + Gap", "90% with Gap", "90% with Border + Gap",
+    *(f"Custom {number}" for number in range(9, 31)),
+    "Top to Bottom", "Left to Right",
+)
+
+# Window counts recorded beside each VFA device type in decimctl.
+_MV_WINDOW_LIMITS = (
+    ("VFA_VFA", 6), ("VFA_VLA", 12), ("VFA_MPA", 16), ("VFA_VPA", 16),
+    ("VFA_MDA", 4), ("VFA_MQC", 4), ("VFA_MQD", 4), ("VFA_VHA", 4),
+    ("VFA_OAA", 9), ("VFA_OBA", 4),
+)
+
+
+def multiview_device_type(serial):
+    """Return decimctl's VFA device type for a multiviewer serial, else None."""
+    prefix = serial.encode("ascii", errors="replace")[:3] if isinstance(serial, str) else bytes(serial)[:3]
+    device_type = decimctl._SERIAL_PREFIX_TO_TYPE.get(prefix)
+    if device_type is None or decimctl.DeviceType.VFA not in device_type:
+        return None
+    return device_type
+
+
+def device_family(model, serial):
+    """Classify a discovered device as a converter, a multiviewer, or unsupported."""
+    if model in {"MD-HX", "MD-LX"}:
+        return "converter"
+    if multiview_device_type(serial) is not None:
+        return "multiviewer"
+    return None
+
+
+def mv_variant(device_type):
+    """Return decimctl's (variant name, window count) for a VFA device type."""
+    return next(((name, windows) for name, windows in _MV_WINDOW_LIMITS
+                 if getattr(decimctl.DeviceType, name) in device_type), (None, None))
+
+
+def mv_window_count(device_type):
+    """Return how many window source fields a VFA device type exposes."""
+    return mv_variant(device_type)[1] or MV_WINDOW_FIELDS
+
+
+def mv_configuration(registers, device_type):
+    """Return the mapped multiview settings of a VFA-family multiviewer."""
+    variant = mv_variant(device_type)
+    return {
+        # Most of the VFA layout is not exposed yet; keep a diagnostic copy.
+        "raw_registers_hex": bytes(registers).hex(),
+        "device_type": variant[0],
+        "max_windows": variant[1],
+        "num_windows_code": int(registers.NumWindows) & MV_NUM_WINDOWS_MASK,
+        "num_windows_code_max": MV_NUM_WINDOWS_MASK,
+        "mv_layout_code": int(registers.MVLayout) & MV_LAYOUT_MASK,
+        "mv_layout_code_max": MV_LAYOUT_MASK,
+        "mv_layout_options": list(MV_LAYOUT_NAMES),
+        # One source code per window, window 1 first.
+        "window_sources": [int(getattr(registers, f"VS{window}")) & MV_WINDOW_SOURCE_MASK
+                           for window in range(1, mv_window_count(device_type) + 1)],
+        "window_source_code_max": MV_WINDOW_SOURCE_MASK,
+    }
+
+
 def read_device(serial, model):
     with decimctl.Device(serial=serial) as device:
         registers = device.registers
@@ -225,9 +302,27 @@ def read_device(serial, model):
                     if hasattr(decimctl, "status_snapshot") else None)
         observed_at = utc_now()
         custom_name = getattr(device, "custom_name", None)
+        mv_type = multiview_device_type(serial) if model not in {"MD-HX", "MD-LX"} else None
+        if mv_type is not None:
+            return {
+                "serial": serial,
+                "model": (snapshot or {}).get("model", decoded(device.desc) or model),
+                "family": "multiviewer",
+                "custom_name": decoded(custom_name) if custom_name else "",
+                "firmware": (snapshot or {}).get("firmware_version", f"{registers.version_major}.{registers.version_minor}"),
+                "register_version": f"{registers.version_major}.{registers.version_minor}",
+                "online": True,
+                "observed_at": observed_at,
+                "last_seen_at": observed_at,
+                # Multiviewer input status is not mapped from the VFA layout.
+                "inputs": None,
+                "configuration": mv_configuration(registers, mv_type),
+                "error": None,
+            }
         return {
             "serial": serial,
             "model": (snapshot or {}).get("model", decoded(device.desc) or model),
+            "family": "converter",
             # Older released decimctl versions do not expose the USB EEPROM
             # custom name; keep status compatible while newer versions do.
             "custom_name": decoded(custom_name) if custom_name else "",
@@ -262,12 +357,13 @@ def poll(known):
     for _manufacturer, model_bytes, serial_bytes in discovered:
         serial = decoded(serial_bytes)
         model = decoded(model_bytes)
-        if model not in {"MD-HX", "MD-LX"}:
+        family = device_family(model, serial)
+        if family is None:
             continue
         try:
             current[serial] = read_device(serial, model)
         except Exception as exc:
-            previous = known.get(serial, {"serial": serial, "model": model, "last_seen_at": None, "inputs": None, "firmware": None, "register_version": None})
+            previous = known.get(serial, {"serial": serial, "model": model, "family": family, "last_seen_at": None, "inputs": None, "firmware": None, "register_version": None})
             current[serial] = dict(previous, online=False, error=f"{type(exc).__name__}: {exc}")
 
     for serial, previous in known.items():

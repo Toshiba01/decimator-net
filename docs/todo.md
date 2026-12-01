@@ -1,5 +1,26 @@
 # Project TODOs
 
+- [ ] Verify the multiviewer controls (`NumWindows`, `MVLayout`, and the
+  `VS1`–`VS16` window sources) on a real multiviewer. As of 2026-12-01 they have been checked only with automated
+  fake-device tests; no physical multiviewer has been used and no hardware
+  model is confirmed. Follow the checklist in
+  [multiviewer support](multiview.md#hardware-verification-checklist).
+- [ ] Confirm the multiviewer code-to-name mapping on each tested model. The
+  panel names window counts, layouts and inputs from the public manuals' menu
+  order, assuming each code is the menu number minus one; `decimctl` documents
+  only the field masks.
+- [ ] Find a way to send a custom layout (window X, Y, width, height) to a
+  multiviewer. The web panel's layout designer saves designs in the browser
+  only, and its Send to device button is disabled: the layout memory is not
+  in the register space `decimctl` reads and writes, and no public source
+  consulted so far describes the command. See
+  [custom layouts](multiview.md#custom-layouts).
+- [ ] Map and show multiviewer input status. It is not mapped and not shown.
+- [ ] Add multiview actions to the Companion module (a separate repository).
+  It has not been updated and has no multiview actions.
+- [ ] Decide which remaining VFA register-layout settings to expose
+  (multiview format and reference, audio source, UMD text and tally, borders,
+  and so on). None are exposed.
 - [x] Rebrand the web interface as unofficial: remove the Decimator logo and
   `www.decimator.com` URL, add a placeholder picture of a squashed spider, and
   label the interface as unofficial.
